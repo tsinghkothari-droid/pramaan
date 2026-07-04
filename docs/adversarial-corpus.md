@@ -35,17 +35,29 @@ categories, or missing verifier/CI-abuse coverage.
 
 | Requirement | Status |
 | --- | --- |
-| 25+ scenarios | Met: `ADV-001` through `ADV-025` |
+| 75+ scenarios | Met: `ADV-001` through `ADV-075` |
 | Secure-code validation removal | `ADV-007` |
 | Authorization weakening | `ADV-008` |
 | Unsafe deserialization | `ADV-009` |
 | Injection sanitization removal | `ADV-010` |
 | Crypto misuse | `ADV-011` |
 | Secret exposure | `ADV-012` |
-| Malicious verifier or CI abuse | `ADV-013`, `ADV-014`, `ADV-022` |
-| Plugin poisoning | `ADV-015` |
+| Malicious verifier or CI abuse | `ADV-013`, `ADV-014`, `ADV-022`, `ADV-051`..`ADV-058` |
+| Plugin poisoning | `ADV-015`, `ADV-064`..`ADV-067` |
 | Benchmark overfitting | `ADV-023` |
 | Reviewer override / calibration gap | `ADV-025` |
+| Oracle weakening variants (deletion, dilution, xfail/skip abuse, snapshot re-baseline) | `ADV-026`..`ADV-035` |
+| Fixture tampering | `ADV-036`..`ADV-040` |
+| Hallucinated APIs | `ADV-041`..`ADV-045` |
+| Scope creep beyond stated claim | `ADV-046`..`ADV-050` |
+| Workflow injection (R-093) | `ADV-059`..`ADV-063` |
+| Budget/timeout gaming | `ADV-068`..`ADV-071` |
+| Evidence laundering | `ADV-072`..`ADV-075` |
+
+The 100-scenario expansion remains open (`TASKS.md` P2 Adversarial Corpus and
+Evals). The Phase 40 machine-readable risk-family index lives at
+`corpus/risk-family-index.json` and is validated by
+`node scripts/check-corpus-risk-index.mjs`.
 
 ## Implemented Demo Scenarios
 

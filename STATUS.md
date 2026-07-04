@@ -134,7 +134,7 @@ be converted into fixtures, policies, schemas, or experiments:
 - 40 source-backed research notes.
 - 30 mapped failure modes.
 - 10 competing or prior-art tools.
-- 25 adversarial fixtures.
+- 75 adversarial fixtures.
 - 3 pilot repositories.
 - Measured runtime and skipped-stage baselines.
 

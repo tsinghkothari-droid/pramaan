@@ -754,7 +754,7 @@ Phase 28.5 acceptance criteria:
 ## P2: Adversarial Corpus and Evals
 
 - [x] Expand the adversarial corpus to 25 scenarios.
-- [ ] Expand the adversarial corpus to 75 scenarios.
+- [x] Expand the adversarial corpus to 75 scenarios.
 - [ ] Expand the adversarial corpus to 100+ scenarios mapped to risk IDs.
 - [ ] Add real-world replay cases from open-source bug-fix PRs.
 - [ ] Add flaky-case quarantine rules.
