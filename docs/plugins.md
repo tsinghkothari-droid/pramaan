@@ -55,6 +55,61 @@ available and a conservative pure-function candidate exists:
 - If either tool is missing, the receipt remains deterministic replay evidence
   and `adapter_availability.reason` explains why.
 
+### Phase 28.2: process-level sandbox hardening
+
+Whenever a Hypothesis or fast-check harness is actually spawned (`tool_backed`
+harnesses only — the deterministic fallback path spawns no child process), the
+child runs under a `pramaan_sandbox::SandboxPolicy`, the same primitive used by
+the AI probe executor (see `docs/ai-probe-generator.md`):
+
+- **Scrubbed environment.** `Command::env_clear()` runs first; only `PATH`,
+  `HOME`, `LANG`, `LC_*`, and `TMPDIR`/`TEMP`/`TMP` survive. Every other parent
+  variable (tokens, `GITHUB_*`, `AWS_*`, etc.) does not reach the child. The
+  fast-check harness additionally receives a synthesized `NODE_PATH` pointing
+  at the repo's `node_modules`, since its cwd moves into the sandbox scratch
+  root and can no longer resolve `fast-check` via Node's normal upward
+  `node_modules` walk.
+- **Isolated working directory.** Each harness run gets its own scratch
+  directory under `<fuzz-out>/sandbox/`; the child's cwd is pinned there. The
+  harness source file itself is still written to `<fuzz-out>/tool-harness/`
+  (not inside the sandbox) since that is what the child reads and executes —
+  the sandbox boundary applies to the child's environment and cwd, not to
+  read access to the harness script Pramaan generated for it.
+- **Post-run cleanup with evidence.** The scratch directory is removed after
+  the harness finishes; success or failure is recorded honestly.
+
+`differential-fuzz.json`'s `sandbox_policy` field (present whenever a harness
+child process was spawned, absent otherwise) carries the same shape as the
+probe executor's evidence:
+
+```json
+{
+  "schema_version": "pramaan.sandbox_policy_evidence.v1",
+  "env_scrubbed": true,
+  "vars_removed_count": 47,
+  "allowlisted_vars": ["HOME", "PATH", "TMPDIR"],
+  "sandbox_root": "target/pramaan-fuzz/sandbox/sandbox-hypothesis-...",
+  "cleanup_status": "success",
+  "enforced": true,
+  "limitations": ["Process-level sandbox only: ... not an OS container or seccomp boundary (Phase 21 scope)."]
+}
+```
+
+This is **process-level isolation only** (env allowlist + scratch-directory
+cwd), not an OS container or seccomp boundary; OS-level sandboxing remains
+Phase 21. Fail-closed: if the sandbox scratch root cannot be created, the
+harness is never spawned and the evidence honestly records `env_scrubbed:
+false`, `enforced: false`, with the reason in `limitations`. If cleanup fails,
+`cleanup_status: "failed"` carries a non-empty `cleanup_error` and `enforced`
+flips to `false` — never silently swallowed.
+
+`scripts/check-fuzz-harness-evidence.mjs` validates this shape whenever a
+harness actually ran. `cargo test -p pramaan-sandbox` and
+`cargo test -p pramaan-cli fuzz` include adversarial tests proving a fake
+secret env var never reaches the child, a fail-closed setup failure never
+claims a scrubbed environment, and a forced cleanup failure is surfaced
+rather than swallowed.
+
 Validate a generated fuzz evidence file with:
 
 ```powershell

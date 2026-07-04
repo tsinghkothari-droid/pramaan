@@ -37,6 +37,58 @@ writes:
 - `probes/executed/ai-probe-execution.json`
 - an updated `ai_probe_generation` receipt
 
+### Phase 28.2: process-level sandbox hardening
+
+Every spawned probe command runs under a `pramaan-sandbox::SandboxPolicy`
+(shared with the fuzz harness runner in `crates/pramaan-cli/src/fuzz.rs`):
+
+- **Scrubbed environment.** The child's environment is cleared
+  (`Command::env_clear`) and only an allowlist survives: `PATH`, `HOME`,
+  `LANG`, `LC_*`, and `TMPDIR`/`TEMP`/`TMP`. Every other parent variable
+  (tokens, `GITHUB_*`, `AWS_*`, etc.) does not reach the child.
+- **Isolated working directory.** Each probe gets its own scratch directory
+  under `probes/executed/sandbox/<probe-id>/`; the child's cwd is pinned
+  there.
+- **Post-run cleanup with evidence.** The scratch directory is removed after
+  the probe finishes; success or failure is recorded honestly, never
+  swallowed.
+
+This is **process-level isolation only** (env allowlist + scratch-directory
+cwd) — it is not an OS container or seccomp boundary. A probe that writes to
+an absolute path outside the sandbox root is not blocked at the OS level;
+`sandbox_policy.limitations` says so explicitly rather than implying
+filesystem containment that does not exist. OS-level sandboxing is tracked
+separately as Phase 21.
+
+Every `ProbeExecutionRecord` that spawns a command (`sandbox_status !=
+rejected_static`) carries a `sandbox_policy` object:
+
+```json
+{
+  "schema_version": "pramaan.sandbox_policy_evidence.v1",
+  "env_scrubbed": true,
+  "vars_removed_count": 44,
+  "allowlisted_vars": ["HOME", "PATH", "PRAMAAN_PROBE_NETWORK", "TMPDIR"],
+  "sandbox_root": "probes/executed/sandbox/probe-001-r-014",
+  "cleanup_status": "success",
+  "enforced": true,
+  "limitations": ["Process-level sandbox only: ... not an OS container or seccomp boundary (Phase 21 scope)."]
+}
+```
+
+Fail-closed: if the scratch directory cannot be created at all, the command is
+never spawned and the evidence honestly records `env_scrubbed: false`,
+`enforced: false`, with the reason in `limitations` — never a fabricated
+`env_scrubbed: true`. If cleanup fails, `cleanup_status: "failed"` carries a
+non-empty `cleanup_error` and `enforced` flips to `false`.
+
+`scripts/check-ai-probe-execution.mjs` accepts an optional second argument
+(`ai-probe-execution.json`) and validates this shape for every spawned probe
+run. `cargo test -p pramaan-sandbox` and `cargo test -p pramaan-cli fuzz`
+include adversarial tests proving a fake secret env var never reaches the
+child, a fail-closed setup failure never claims a scrubbed environment, and a
+forced cleanup failure is surfaced rather than swallowed.
+
 Accepted probes must pass all of these checks:
 
 - contain the `pramaan-accepted-probe` marker;
