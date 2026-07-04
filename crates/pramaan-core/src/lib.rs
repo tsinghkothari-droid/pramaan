@@ -616,11 +616,7 @@ impl MutationSummary {
 
     pub fn kill_rate_percent(&self) -> Option<u8> {
         let executable = self.killed + self.survived + self.timed_out;
-        if executable == 0 {
-            None
-        } else {
-            Some(((self.killed * 100) / executable) as u8)
-        }
+        (self.killed * 100).checked_div(executable).map(|v| v as u8)
     }
 }
 
@@ -3969,11 +3965,10 @@ fn parse_u64_metadata(receipt: &Receipt, key: &str) -> Option<u64> {
 }
 
 fn per_million(numerator: u64, denominator: u64) -> u32 {
-    if denominator == 0 {
-        0
-    } else {
-        ((numerator.saturating_mul(1_000_000) + denominator / 2) / denominator) as u32
-    }
+    (numerator.saturating_mul(1_000_000) + denominator / 2)
+        .checked_div(denominator)
+        .map(|v| v as u32)
+        .unwrap_or(0)
 }
 
 fn wilson_lower_bound_per_million(successes: u64, trials: u64) -> u32 {
@@ -3991,11 +3986,10 @@ fn wilson_lower_bound_per_million(successes: u64, trials: u64) -> u32 {
 }
 
 fn rule_of_three_bound_per_million(trials: u64) -> u32 {
-    if trials == 0 {
-        1_000_000
-    } else {
-        ((3_000_000 + trials / 2) / trials).min(1_000_000) as u32
-    }
+    (3_000_000 + trials / 2)
+        .checked_div(trials)
+        .map(|v| v.min(1_000_000) as u32)
+        .unwrap_or(1_000_000)
 }
 
 fn risk_list_or_none(risk_ids: &[String]) -> String {
