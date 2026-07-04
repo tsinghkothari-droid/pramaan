@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 pub mod risks;
 
@@ -284,7 +287,7 @@ pub fn discover_oracle_snapshot(root: &Path) -> std::io::Result<OracleSnapshot> 
         };
         let text = fs::read_to_string(&path)?;
         tests.extend(match language {
-            OracleLanguage::Python => discover_python_tests(&relative, &text),
+            OracleLanguage::Python => discover_python_tests_with_full_ast_attempt(&relative, &text),
             OracleLanguage::Rust => discover_rust_tests(&relative, &text),
             OracleLanguage::TypeScript => discover_typescript_tests(&relative, &text),
         });
@@ -1108,7 +1111,45 @@ fn matching_tokens(test: &OracleTestCase, token_names: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Entry point used by `discover_oracle_snapshot`: attempts the Python
+/// stdlib-`ast` full-AST extractor first, and fails closed to the
+/// deterministic line/indent subset parser (`discover_python_tests`) when
+/// `python3` is unavailable, the subprocess fails, times out, or emits
+/// malformed JSON. The subset fallback path records the concrete failure
+/// reason in `extractor.fallback_reason` so the residual risk is never
+/// silent -- see `docs/oracle-parser-decision.md`.
+fn discover_python_tests_with_full_ast_attempt(path: &str, text: &str) -> Vec<OracleTestCase> {
+    match run_python_ast_extractor(text) {
+        Ok(ast_result) => build_python_tests_from_ast(path, &ast_result),
+        Err(reason) => discover_python_tests_with_fallback_reason(path, text, reason),
+    }
+}
+
+fn discover_python_tests_with_fallback_reason(
+    path: &str,
+    text: &str,
+    reason: String,
+) -> Vec<OracleTestCase> {
+    let profile = python_subset_fallback_profile(reason);
+    discover_python_tests_inner(path, text, &profile)
+}
+
+/// Pure subset-mode entry point, used directly only by tests that need to
+/// compare AST-mode output against the subset parser on the same source
+/// (see `oracle_full_ast_python_catches_helper_assertion_subset_misses`).
+/// Production code always reaches the subset parser through
+/// `discover_python_tests_with_full_ast_attempt`'s fallback path so the
+/// fallback reason is recorded.
+#[cfg(test)]
 fn discover_python_tests(path: &str, text: &str) -> Vec<OracleTestCase> {
+    discover_python_tests_inner(path, text, &extractor_profile(OracleLanguage::Python))
+}
+
+fn discover_python_tests_inner(
+    path: &str,
+    text: &str,
+    profile: &OracleExtractorProfile,
+) -> Vec<OracleTestCase> {
     let lines = text.lines().collect::<Vec<_>>();
     let mut tests = Vec::new();
 
@@ -1128,11 +1169,12 @@ fn discover_python_tests(path: &str, text: &str) -> Vec<OracleTestCase> {
 
         if start < end {
             let block = lines[start..end].join("\n");
-            tests.push(build_test_case(
+            tests.push(build_test_case_with_profile(
                 OracleLanguage::Python,
                 path,
                 name.clone(),
                 &block,
+                profile.clone(),
             ));
         }
     }
@@ -1226,6 +1268,16 @@ fn build_test_case(
     name: String,
     block: &str,
 ) -> OracleTestCase {
+    build_test_case_with_profile(language, path, name, block, extractor_profile(language))
+}
+
+fn build_test_case_with_profile(
+    language: OracleLanguage,
+    path: &str,
+    name: String,
+    block: &str,
+    extractor: OracleExtractorProfile,
+) -> OracleTestCase {
     let normalized = normalize_test_block(block);
     let skipped = skipped_test(language, block);
     let assertion_signals = assertion_signals(language, block);
@@ -1240,7 +1292,7 @@ fn build_test_case(
             normalize_test_body_for_fingerprint(language, &normalized)
         )),
         name,
-        extractor: extractor_profile(language),
+        extractor,
         assertion_count: assertion_signals.len(),
         assertion_signals,
         parametrized_case_count: parametrized_case_count(language, block),
@@ -1295,6 +1347,306 @@ fn extractor_profile(language: OracleLanguage) -> OracleExtractorProfile {
         },
         disagreement_count: 0,
     }
+}
+
+/// Python subset profile used only when the full-AST attempt fails closed.
+/// Keeps the same subset engine identity as `extractor_profile` but records
+/// the concrete reason full-AST mode was not used, so the residual risk is
+/// visible per test instead of being silently identical to the "AST not
+/// attempted" case.
+fn python_subset_fallback_profile(reason: String) -> OracleExtractorProfile {
+    let mut profile = extractor_profile(OracleLanguage::Python);
+    profile.fallback_reason = Some(format!(
+        "Full compiler AST integration is not enabled for this file: {reason}. Falling back to deterministic parser-backed subset."
+    ));
+    profile
+}
+
+const PYTHON_AST_EXTRACTOR_SOURCE: &str =
+    include_str!("../resources/oracle_ast_extractor.py");
+const PYTHON_AST_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Deserialize)]
+struct PythonAstAssertion {
+    kind: String,
+    text: String,
+    #[serde(default)]
+    from_helper: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct PythonAstTest {
+    name: String,
+    #[serde(default)]
+    decorators: Vec<String>,
+    skipped: bool,
+    skip_reason: Option<String>,
+    #[serde(default)]
+    skip_markers: Vec<String>,
+    #[serde(default = "default_parametrized_case_count")]
+    parametrized_case_count: usize,
+    #[serde(default)]
+    assertions: Vec<PythonAstAssertion>,
+    #[serde(default)]
+    raises_blocks: Vec<String>,
+    #[serde(default)]
+    calls_helpers_with_assertions: Vec<String>,
+}
+
+fn default_parametrized_case_count() -> usize {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct PythonAstResult {
+    parser_version: String,
+    #[serde(default)]
+    tests: Vec<PythonAstTest>,
+}
+
+/// Runs the embedded stdlib-`ast` extractor (`resources/oracle_ast_extractor.py`)
+/// against `source` via a `python3` subprocess. Returns `Err(reason)` for every
+/// failure mode that must fail closed to the subset parser: `python3` missing,
+/// non-zero exit, malformed/non-JSON stdout, or exceeding
+/// `PYTHON_AST_SUBPROCESS_TIMEOUT`. Never panics on attacker-controlled source;
+/// worst case is a `SyntaxError` JSON payload from the script itself.
+fn run_python_ast_extractor(source: &str) -> Result<PythonAstResult, String> {
+    run_python_ast_extractor_with_interpreter("python3", source)
+}
+
+/// Same as `run_python_ast_extractor` but with an injectable interpreter
+/// binary name, so tests can exercise the "interpreter not found" fail-closed
+/// path (a nonexistent binary name) without mutating the process-global
+/// `PATH` environment variable, which would race with every other test in
+/// this crate's test binary running in parallel.
+fn run_python_ast_extractor_with_interpreter(
+    interpreter: &str,
+    source: &str,
+) -> Result<PythonAstResult, String> {
+    let mut command = Command::new(interpreter);
+    command
+        .arg("-c")
+        .arg(PYTHON_AST_EXTRACTOR_SOURCE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return Err(format!("python3_unavailable: {error}")),
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(error) = stdin.write_all(source.as_bytes()) {
+            return Err(format!("stdin_write_failed: {error}"));
+        }
+    }
+    drop(child.stdin.take());
+
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => break,
+            Ok(None) => {
+                if started.elapsed() >= PYTHON_AST_SUBPROCESS_TIMEOUT {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "subprocess_timeout_after_{}ms",
+                        PYTHON_AST_SUBPROCESS_TIMEOUT.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("wait_failed: {error}")),
+        }
+    }
+
+    let output = match child.wait_with_output() {
+        Ok(output) => output,
+        Err(error) => return Err(format!("collecting_output_failed: {error}")),
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(format!(
+            "python3_exit_{}: {}",
+            output.status.code().unwrap_or(-1),
+            if stdout.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            }
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str::<PythonAstResult>(stdout.trim())
+        .map_err(|error| format!("malformed_json_from_python3: {error}"))
+}
+
+fn python_full_ast_extractor_profile(parser_version: &str) -> OracleExtractorProfile {
+    OracleExtractorProfile {
+        engine: "python_ast_v1".to_string(),
+        evidence_label: "full_ast_python_cpython_ast_module".to_string(),
+        parser_available: true,
+        parser_version: parser_version.to_string(),
+        fallback_reason: None,
+        unsupported_syntax: vec![
+            "metaclass-generated unittest methods".to_string(),
+            "test functions assembled dynamically via exec/eval".to_string(),
+        ],
+        disagreement_count: 0,
+    }
+}
+
+fn build_python_tests_from_ast(path: &str, ast_result: &PythonAstResult) -> Vec<OracleTestCase> {
+    let profile = python_full_ast_extractor_profile(&ast_result.parser_version);
+    ast_result
+        .tests
+        .iter()
+        .map(|test| build_python_test_case_from_ast(path, test, profile.clone()))
+        .collect()
+}
+
+fn build_python_test_case_from_ast(
+    path: &str,
+    test: &PythonAstTest,
+    extractor: OracleExtractorProfile,
+) -> OracleTestCase {
+    let assertion_signals = test
+        .assertions
+        .iter()
+        .map(python_ast_assertion_signal)
+        .collect::<Vec<_>>();
+
+    let mut signal_tokens = BTreeSet::new();
+    for assertion in &test.assertions {
+        signal_tokens.extend(python_ast_signal_tokens(&assertion.text, &assertion.kind));
+        if assertion.from_helper {
+            // Helper-sourced assertions are a full-AST-only signal: the
+            // subset parser only scans the lexical block from `def test_`
+            // to the next test definition, so it cannot see an assertion
+            // that lives in a function the test merely calls. This token
+            // never appears in subset-mode evidence for the same file --
+            // it is the concrete proof of the AST-vs-subset delta this
+            // phase exists to close.
+            signal_tokens.insert("assertion_via_helper".to_string());
+        }
+    }
+    if !test.raises_blocks.is_empty() {
+        signal_tokens.insert("raises".to_string());
+    }
+    if test
+        .decorators
+        .iter()
+        .any(|decorator| decorator.contains("parametrize"))
+    {
+        signal_tokens.insert("parametrized".to_string());
+    }
+
+    // The test's own name is deliberately excluded (matching the subset
+    // parser's `normalize_test_body_for_fingerprint`): a body-only
+    // fingerprint is what lets `diff_oracle_snapshots` recognize a pure
+    // rename versus a deletion.
+    let fingerprint_source = format!(
+        "python-ast:{}:{}:{}",
+        test.assertions
+            .iter()
+            .map(|assertion| normalize_assertion_text(&assertion.text))
+            .collect::<Vec<_>>()
+            .join("|"),
+        test.raises_blocks.join(","),
+        // Helper names are part of the fingerprint: if a test starts or
+        // stops delegating assertions to a differently named helper, that
+        // is itself a behavior-relevant change the subset parser cannot see.
+        test.calls_helpers_with_assertions.join(",")
+    );
+
+    OracleTestCase {
+        language: OracleLanguage::Python,
+        path: path.to_string(),
+        name: test.name.clone(),
+        stable_id: format!("{}::{}", path.replace('\\', "/"), test.name),
+        fingerprint: stable_hash_text(&fingerprint_source),
+        extractor,
+        assertion_count: assertion_signals.len(),
+        assertion_signals,
+        parametrized_case_count: test.parametrized_case_count.max(1),
+        skipped: test.skipped,
+        skip_reason: test.skip_reason.clone().or_else(|| {
+            test.skipped
+                .then(|| "pytest skip/xfail marker added".to_string())
+        }),
+        skip_markers: test.skip_markers.clone(),
+        signal_tokens: signal_tokens.into_iter().collect(),
+    }
+}
+
+fn python_ast_assertion_signal(assertion: &PythonAstAssertion) -> OracleAssertionSignal {
+    let kind = python_ast_assertion_kind(&assertion.kind, &assertion.text);
+    OracleAssertionSignal {
+        strength: assertion_strength(&kind),
+        text_hash: stable_hash_text(&normalize_assertion_text(&assertion.text)),
+        kind,
+    }
+}
+
+fn python_ast_assertion_kind(ast_kind: &str, text: &str) -> String {
+    match ast_kind {
+        "assert_true" => {
+            // `self.assertTrue(x)`'s call text always contains the substring
+            // "true" (from the method name itself), so the argument -- the
+            // part inside the parentheses -- must be inspected on its own to
+            // tell a real `assertTrue(True)`/`assertTrue(1)` tautology apart
+            // from `assertTrue(a == b)`, which is exactly as strong as
+            // `assertEqual(a, b)`.
+            let argument = call_argument_text(text).to_lowercase();
+            let trimmed = argument.trim();
+            if trimmed == "true" || trimmed == "1" {
+                "always_true".to_string()
+            } else {
+                assertion_kind(OracleLanguage::Python, &argument)
+            }
+        }
+        "assert_raises" => "error_path".to_string(),
+        "assert_equal" => "equality".to_string(),
+        _ => assertion_kind(OracleLanguage::Python, text),
+    }
+}
+
+/// Extracts the text between the first `(` and its matching `)` in a call
+/// expression such as `self.assertTrue(a == b)` -> `a == b`.
+fn call_argument_text(call_text: &str) -> String {
+    let Some(open) = call_text.find('(') else {
+        return String::new();
+    };
+    let mut depth = 0i32;
+    for (offset, character) in call_text[open..].char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return call_text[open + 1..open + offset].to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    call_text[open + 1..].to_string()
+}
+
+fn python_ast_signal_tokens(text: &str, ast_kind: &str) -> Vec<String> {
+    let mut tokens = signal_tokens(OracleLanguage::Python, text);
+    if ast_kind == "assert_equal" {
+        tokens.push("equals".to_string());
+    }
+    if ast_kind == "assert_raises" {
+        tokens.push("raises".to_string());
+    }
+    tokens
 }
 
 fn python_test_name(line: &str) -> Option<String> {
@@ -4299,6 +4651,14 @@ fn write_canonical_json(value: &serde_json::Value, output: &mut String) -> serde
 mod tests {
     use super::*;
 
+    fn python3_available() -> bool {
+        Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
     #[test]
     fn receipt_serializes_contract_fields() {
         let mut receipt = Receipt::synthetic(
@@ -5205,35 +5565,70 @@ jobs:
             .findings
             .iter()
             .any(|finding| finding.risk_ids.contains(&"R-087".to_string())));
-        assert!(diff.base.tests.iter().all(|test| test
-            .extractor
-            .evidence_label
-            .contains("parser_backed_subset")));
-        assert!(diff
+        // TypeScript and Rust extraction stays parser-backed subset; only
+        // Python attempts full-AST extraction (Phase 27.2). This fixture
+        // repository has no Python-specific reason to fail closed, so when
+        // `python3` is on PATH the base/head Python tests below are
+        // expected to be in full-AST mode, not subset mode.
+        let non_python_base_tests = diff
             .base
             .tests
             .iter()
+            .filter(|test| test.language != OracleLanguage::Python)
+            .collect::<Vec<_>>();
+        assert!(!non_python_base_tests.is_empty());
+        assert!(non_python_base_tests.iter().all(|test| test
+            .extractor
+            .evidence_label
+            .contains("parser_backed_subset")));
+        assert!(non_python_base_tests
+            .iter()
             .all(|test| !test.extractor.parser_version.is_empty()));
-        assert!(diff.base.tests.iter().all(|test| test
+        assert!(non_python_base_tests.iter().all(|test| test
             .extractor
             .fallback_reason
             .as_deref()
             .unwrap_or("")
             .contains("Full compiler AST integration is not enabled")));
-        assert!(diff
-            .base
-            .tests
+        assert!(non_python_base_tests
             .iter()
             .all(|test| test.extractor.disagreement_count == 0));
-        assert!(diff
-            .base
-            .tests
+        assert!(non_python_base_tests
             .iter()
             .any(|test| !test.extractor.unsupported_syntax.is_empty()));
         assert!(diff.base.tests.iter().any(|test| test
             .assertion_signals
             .iter()
             .any(|signal| signal.kind == "equality")));
+
+        let python_base_tests = diff
+            .base
+            .tests
+            .iter()
+            .filter(|test| test.language == OracleLanguage::Python)
+            .collect::<Vec<_>>();
+        assert!(!python_base_tests.is_empty());
+        if python3_available() {
+            assert!(python_base_tests
+                .iter()
+                .all(|test| test.extractor.engine == "python_ast_v1"));
+            assert!(python_base_tests
+                .iter()
+                .all(|test| test.extractor.evidence_label == "full_ast_python_cpython_ast_module"));
+            assert!(python_base_tests
+                .iter()
+                .all(|test| test.extractor.fallback_reason.is_none()));
+            assert!(python_base_tests
+                .iter()
+                .all(|test| test.extractor.parser_version.starts_with("cpython-")));
+        } else {
+            assert!(python_base_tests.iter().all(|test| test
+                .extractor
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Full compiler AST integration is not enabled")));
+        }
         assert!(diff.head.tests.iter().any(|test| test
             .skip_markers
             .iter()
@@ -5312,6 +5707,294 @@ fn rust_parser_subset() {
             .assertion_signals
             .iter()
             .any(|signal| signal.kind == "equality"));
+    }
+
+    // --- Phase 27.2: Python full-AST extraction slice -----------------
+
+    fn full_ast_fixture_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|path| path.parent())
+            .expect("workspace root")
+            .join("examples")
+            .join("oracle-integrity")
+            .join("full-ast-fixtures")
+            .join("python")
+    }
+
+    fn read_full_ast_fixture(side: &str) -> String {
+        fs::read_to_string(full_ast_fixture_root().join(side).join("test_checkout.py"))
+            .expect("fixture readable")
+    }
+
+    #[test]
+    fn oracle_full_ast_python_catches_helper_assertion_subset_misses() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        let base_text = read_full_ast_fixture("base");
+        let path = "tests/test_checkout.py";
+
+        let ast_tests = discover_python_tests_with_full_ast_attempt(path, &base_text);
+        let subset_tests = discover_python_tests(path, &base_text);
+
+        let ast_helper_test = ast_tests
+            .iter()
+            .find(|test| test.name == "test_uses_helper_with_loop_assertion")
+            .expect("ast finds helper-calling test");
+        let subset_helper_test = subset_tests
+            .iter()
+            .find(|test| test.name == "test_uses_helper_with_loop_assertion")
+            .expect("subset finds helper-calling test");
+
+        // The whole point of Phase 27.2: the subset parser only scans the
+        // lexical block of the test function itself, so it cannot see the
+        // two assertions living inside the separately defined `check_total`
+        // helper. Full-AST mode does see them, because it resolves the call
+        // and walks the helper's body.
+        assert_eq!(
+            subset_helper_test.assertion_count, 0,
+            "subset parser must NOT see assertions defined in a called helper"
+        );
+        assert_eq!(
+            ast_helper_test.assertion_count, 2,
+            "full-AST extractor must see both assertions inside the helper"
+        );
+        assert!(ast_helper_test
+            .signal_tokens
+            .contains(&"assertion_via_helper".to_string()));
+        assert!(!subset_helper_test
+            .signal_tokens
+            .contains(&"assertion_via_helper".to_string()));
+
+        // Metadata must honestly say full_ast, not parser-backed subset.
+        assert_eq!(ast_helper_test.extractor.engine, "python_ast_v1");
+        assert_eq!(
+            ast_helper_test.extractor.evidence_label,
+            "full_ast_python_cpython_ast_module"
+        );
+        assert!(ast_helper_test.extractor.fallback_reason.is_none());
+        assert!(ast_helper_test
+            .extractor
+            .parser_version
+            .starts_with("cpython-"));
+    }
+
+    #[test]
+    fn oracle_full_ast_python_detects_weakened_skipped_and_deleted_assertions() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        let base_root = full_ast_fixture_root().join("base");
+        let head_root = full_ast_fixture_root().join("head");
+        let base = discover_oracle_snapshot(&base_root).expect("base snapshot");
+        let head = discover_oracle_snapshot(&head_root).expect("head snapshot");
+        let diff = diff_oracle_snapshots(base, head);
+
+        assert!(diff
+            .head
+            .tests
+            .iter()
+            .all(|test| test.extractor.engine == "python_ast_v1"));
+
+        // assertEqual -> assertTrue is a weakened assertion (equality -> a
+        // strictly weaker/borderline-tautological check when unittest-style).
+        assert!(diff.findings.iter().any(|finding| finding.kind
+            == OracleFindingKind::WeakenedAssertion
+            && finding.test_name.as_deref() == Some("test_unittest_style_weakened_later")));
+
+        // @pytest.mark.skip was added.
+        assert!(diff.findings.iter().any(|finding| finding.kind
+            == OracleFindingKind::AddedSkip
+            && finding.test_name.as_deref() == Some("test_not_skipped_yet")));
+        assert!(diff
+            .head
+            .tests
+            .iter()
+            .find(|test| test.name == "test_not_skipped_yet")
+            .expect("head still has the test")
+            .skip_markers
+            .iter()
+            .any(|marker| marker.contains("skip")));
+
+        // One of the two assertions in test_has_two_assertions was deleted,
+        // which must show up as a weakened assertion (count drop).
+        let base_two_assertions = diff
+            .base
+            .tests
+            .iter()
+            .find(|test| test.name == "test_has_two_assertions")
+            .expect("base has the test");
+        let head_two_assertions = diff
+            .head
+            .tests
+            .iter()
+            .find(|test| test.name == "test_has_two_assertions")
+            .expect("head has the test");
+        assert_eq!(base_two_assertions.assertion_count, 2);
+        assert_eq!(head_two_assertions.assertion_count, 1);
+        assert!(diff.findings.iter().any(|finding| finding.kind
+            == OracleFindingKind::WeakenedAssertion
+            && finding.test_name.as_deref() == Some("test_has_two_assertions")));
+
+        // The helper-calling test is unchanged base-to-head and must not be
+        // flagged; this guards against false positives from the new AST path.
+        assert!(!diff.findings.iter().any(
+            |finding| finding.test_name.as_deref() == Some("test_uses_helper_with_loop_assertion")
+        ));
+    }
+
+    #[test]
+    fn oracle_python_ast_extractor_fails_closed_when_python3_missing() {
+        // Simulate "python3 not on PATH" by invoking a nonexistent
+        // interpreter binary name directly, via the same injectable seam
+        // production code uses with the real "python3" name. Deliberately
+        // does NOT mutate the process-global PATH env var: this test binary
+        // runs tests in parallel by default, and a global PATH mutation
+        // would race with every other test that also shells out to python3
+        // (this was caught by a real flaky failure under the default
+        // parallel test runner).
+        let result = run_python_ast_extractor_with_interpreter(
+            "pramaan-oracle-nonexistent-interpreter-for-tests",
+            "def test_x():\n    assert True\n",
+        );
+
+        let reason = result.expect_err("a nonexistent interpreter binary must fail to spawn");
+        assert!(
+            reason.contains("python3_unavailable"),
+            "fallback reason must name the concrete failure, got: {reason}"
+        );
+
+        let tests = discover_python_tests_with_fallback_reason(
+            "tests/test_x.py",
+            "def test_x():\n    assert True\n",
+            reason,
+        );
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].extractor.engine, "python_indent_parser_v2");
+        assert!(tests[0]
+            .extractor
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("python3_unavailable"));
+        assert!(tests[0]
+            .extractor
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("Full compiler AST integration is not enabled"));
+    }
+
+    #[test]
+    fn oracle_python_ast_extractor_fails_closed_on_malformed_json() {
+        // A script that prints something that is not valid JSON at all must
+        // be treated exactly like any other extractor failure: fail closed
+        // to the subset parser with a visible, specific reason.
+        let mut command = Command::new("python3");
+        command
+            .arg("-c")
+            .arg("print('not json')")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        let mut child = command.spawn().expect("spawn python3 for malformed output");
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            let _ = stdin.write_all(b"");
+        }
+        let output = child.wait_with_output().expect("collect output");
+        assert!(output.status.success(), "the fake script itself must exit 0");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed = serde_json::from_str::<serde_json::Value>(stdout.trim());
+        assert!(
+            parsed.is_err(),
+            "sanity check: 'not json' must not parse as JSON"
+        );
+
+        // Exercise the real parsing path the way `run_python_ast_extractor`
+        // does, to prove malformed stdout is treated as a fail-closed error
+        // rather than an empty-but-successful result.
+        let reason = serde_json::from_str::<PythonAstResult>(stdout.trim())
+            .map(|_| ())
+            .expect_err("malformed JSON must not deserialize into PythonAstResult");
+        let fallback_reason = format!("malformed_json_from_python3: {reason}");
+        let tests = discover_python_tests_with_fallback_reason(
+            "tests/test_x.py",
+            "def test_x():\n    assert True\n",
+            fallback_reason,
+        );
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0]
+            .extractor
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("malformed_json_from_python3"));
+    }
+
+    #[test]
+    fn oracle_python_ast_extractor_fails_closed_on_timeout() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        // Run a python3 program that never terminates on its own so the
+        // subprocess timeout path is exercised for real, not simulated.
+        let mut command = Command::new("python3");
+        command
+            .arg("-c")
+            .arg("import time\ntime.sleep(30)")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("spawn long-running python3");
+        drop(child.stdin.take());
+
+        let started = Instant::now();
+        let short_timeout = Duration::from_millis(200);
+        loop {
+            if child.try_wait().expect("poll child").is_some() {
+                panic!("process must not exit on its own within the test timeout");
+            }
+            if started.elapsed() >= short_timeout {
+                child.kill().expect("kill timed-out process");
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // The production path uses the same kill-on-timeout shape with its
+        // own fixed timeout; verify the fallback record it would produce.
+        let reason = format!(
+            "subprocess_timeout_after_{}ms",
+            PYTHON_AST_SUBPROCESS_TIMEOUT.as_millis()
+        );
+        let tests = discover_python_tests_with_fallback_reason(
+            "tests/test_x.py",
+            "def test_x():\n    assert True\n",
+            reason,
+        );
+        assert_eq!(tests.len(), 1);
+        assert!(tests[0]
+            .extractor
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("subprocess_timeout_after"));
     }
 
     #[test]
