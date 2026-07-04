@@ -1,10 +1,13 @@
 use anyhow::{Context, Result};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
+use pramaan_bundle::signing::{
+    generate_keypair, public_key_file_from_contents, signing_key_from_file_contents, SigningKeyFile,
+};
 use pramaan_bundle::{
     build_manifest, emit_offline_attestations, export_redacted_bundle, read_manifest, sha256_hex,
-    verify_bundle, verify_offline_attestations, write_manifest, BundleBuildOptions, BundleManifest,
-    MANIFEST_FILE_NAME,
+    sign_bundle, verify_bundle, verify_bundle_signature, verify_offline_attestations,
+    write_manifest, BundleBuildOptions, BundleManifest, MANIFEST_FILE_NAME,
 };
 use pramaan_core::risks::{
     CLAIM_SCOPE_API_NOT_MENTIONED, CLAIM_SCOPE_LOW_CONFIDENCE, CLAIM_SCOPE_NO_PR_METADATA,
@@ -50,6 +53,8 @@ struct Cli {
 enum Commands {
     Verify(VerifyArgs),
     Bundle(BundleArgs),
+    /// Manage Ed25519 signing keys.
+    Key(KeyArgs),
     StaticChecks(StaticChecksArgs),
     Oracle(OracleArgs),
     Mutation(MutationArgs),
@@ -63,6 +68,31 @@ enum Commands {
     Feedback(FeedbackArgs),
     Report(ReportArgs),
     Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Parser)]
+struct KeyArgs {
+    #[command(subcommand)]
+    command: KeyCommands,
+}
+
+#[derive(Debug, Subcommand)]
+enum KeyCommands {
+    /// Generate a new Ed25519 key pair (JSON + PEM, private key written 0600).
+    Generate(KeyGenerateArgs),
+}
+
+#[derive(Debug, Parser)]
+struct KeyGenerateArgs {
+    /// Directory to write the key files into.
+    #[arg(long, default_value = ".")]
+    out_dir: PathBuf,
+    /// Base name for the emitted key files.
+    #[arg(long, default_value = "pramaan-signing-key")]
+    name: String,
+    /// Overwrite existing key files instead of refusing.
+    #[arg(long, default_value_t = false)]
+    force: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -98,6 +128,10 @@ struct BundleArgs {
 enum BundleCommands {
     Verify(BundleVerifyArgs),
     Attest(BundleAttestArgs),
+    /// Sign the bundle's in-toto statement with a native Ed25519 key.
+    Sign(BundleSignArgs),
+    /// Verify the bundle's native Ed25519 DSSE signature.
+    VerifySignature(BundleVerifySignatureArgs),
     VerifyOffline(BundleVerifyOfflineArgs),
     ExportRedacted(BundleExportRedactedArgs),
     CosignPlan(BundleCosignPlanArgs),
@@ -111,6 +145,34 @@ struct BundleVerifyArgs {
 #[derive(Debug, Parser)]
 struct BundleAttestArgs {
     path: PathBuf,
+}
+
+#[derive(Debug, Parser)]
+struct BundleSignArgs {
+    path: PathBuf,
+    /// Path to the signing key (Pramaan signing-key JSON or PKCS#8 PEM).
+    #[arg(long)]
+    key: PathBuf,
+}
+
+#[derive(Debug, Parser)]
+struct BundleVerifySignatureArgs {
+    path: PathBuf,
+    /// Pin the public key you trust (Pramaan public-key JSON or SPKI PEM).
+    /// Without it, verification is cryptographically valid but self-asserted.
+    #[arg(long = "public-key")]
+    public_key: Option<PathBuf>,
+    /// Treat a valid-but-unpinned signature as an acceptable (exit 0) outcome.
+    /// Off by default: an unpinned signature is not an authoritative result.
+    #[arg(long = "allow-unpinned", default_value_t = false)]
+    allow_unpinned: bool,
+    /// Treat a signed bundle whose verdict is not PASSED as acceptable (exit 0).
+    /// Off by default so a signed FAILED/WARNING bundle cannot be greenlit.
+    #[arg(long = "allow-nonpassing", default_value_t = false)]
+    allow_nonpassing: bool,
+    /// Emit a JSON report instead of human-readable text.
+    #[arg(long, default_value_t = false)]
+    json: bool,
 }
 
 #[derive(Debug, Parser)]
@@ -401,6 +463,7 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Verify(args) => run_verify(args),
         Commands::Bundle(args) => run_bundle(args),
+        Commands::Key(args) => run_key(args),
         Commands::StaticChecks(args) => static_checks::run_static_checks(args.repo, args.out),
         Commands::Oracle(args) => oracle::run_oracle(args.base_repo, args.head_repo, args.out),
         Commands::Mutation(args) => mutation::run_mutation(
@@ -2236,6 +2299,8 @@ fn run_bundle(args: BundleArgs) -> Result<()> {
             println!("note: local/offline attestation is evidence, not a correctness proof");
             Ok(())
         }
+        BundleCommands::Sign(args) => run_bundle_sign(args),
+        BundleCommands::VerifySignature(args) => run_bundle_verify_signature(args),
         BundleCommands::VerifyOffline(args) => {
             let report = verify_offline_attestations(&args.path)
                 .context("verifying offline attestation material")?;
@@ -2257,6 +2322,194 @@ fn run_bundle(args: BundleArgs) -> Result<()> {
             Ok(())
         }
         BundleCommands::CosignPlan(args) => run_bundle_cosign_plan(args),
+    }
+}
+
+fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .with_context(|| format!("serializing {}", path.display()))?;
+    fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+}
+
+/// Write secret bytes to a file that is created with `0600` permissions from
+/// the outset (no world-readable window). On non-unix, warns that permissions
+/// cannot be restricted.
+fn write_secret_file(path: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    use std::io::Write;
+    if force && path.exists() {
+        fs::remove_file(path)
+            .with_context(|| format!("removing existing {}", path.display()))?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("creating {} with restricted permissions", path.display()))?;
+    #[cfg(not(unix))]
+    eprintln!(
+        "WARNING: cannot restrict permissions on {} on this platform; protect it manually.",
+        path.display()
+    );
+    file.write_all(bytes)
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+fn run_key(args: KeyArgs) -> Result<()> {
+    match args.command {
+        KeyCommands::Generate(args) => run_key_generate(args),
+    }
+}
+
+fn run_key_generate(args: KeyGenerateArgs) -> Result<()> {
+    let generated =
+        generate_keypair(timestamp(Utc::now())).context("generating Ed25519 key pair")?;
+
+    fs::create_dir_all(&args.out_dir)
+        .with_context(|| format!("creating {}", args.out_dir.display()))?;
+    let private_json = args.out_dir.join(format!("{}.json", args.name));
+    let public_json = args.out_dir.join(format!("{}.pub.json", args.name));
+    let private_pem = args.out_dir.join(format!("{}.pem", args.name));
+    let public_pem = args.out_dir.join(format!("{}.pub.pem", args.name));
+
+    if !args.force {
+        for path in [&private_json, &public_json, &private_pem, &public_pem] {
+            if path.exists() {
+                anyhow::bail!("{} already exists (use --force to overwrite)", path.display());
+            }
+        }
+    }
+
+    let private_json_bytes = serde_json::to_vec_pretty(&generated.signing_key_file)
+        .context("serializing private key")?;
+    write_secret_file(&private_json, &private_json_bytes, args.force)?;
+    write_secret_file(&private_pem, generated.private_key_pem.as_bytes(), args.force)?;
+    write_json_pretty(&public_json, &generated.public_key_file)?;
+    fs::write(&public_pem, generated.public_key_pem.as_bytes())
+        .with_context(|| format!("writing {}", public_pem.display()))?;
+
+    println!("Pramaan Ed25519 key pair generated");
+    println!("key_id: {}", generated.key_id);
+    println!("private_key_json: {}", private_json.display());
+    println!("private_key_pem: {}", private_pem.display());
+    println!("public_key_json: {}", public_json.display());
+    println!("public_key_pem: {}", public_pem.display());
+    println!(
+        "WARNING: the private key files are secrets. Do not commit or share them; \
+         anyone who has them can forge Pramaan signatures."
+    );
+    Ok(())
+}
+
+fn run_bundle_sign(args: BundleSignArgs) -> Result<()> {
+    let contents = fs::read_to_string(&args.key)
+        .with_context(|| format!("reading signing key {}", args.key.display()))?;
+    let signing_key: SigningKeyFile =
+        signing_key_from_file_contents(&contents, timestamp(Utc::now()))
+            .context("loading signing key")?;
+    let report = sign_bundle(&args.path, &signing_key).context("signing bundle")?;
+    println!("Pramaan bundle signed");
+    println!("bundle: {}", report.bundle_root.display());
+    println!("statement: {}", report.statement_path.display());
+    println!("dsse_envelope: {}", report.envelope_path.display());
+    println!("payload_sha256: {}", report.payload_digest.prefixed());
+    println!("key_id: {}", report.key_id);
+    println!(
+        "verify with: pramaan bundle verify-signature {} --public-key <public-key>",
+        report.bundle_root.display()
+    );
+    Ok(())
+}
+
+fn run_bundle_verify_signature(args: BundleVerifySignatureArgs) -> Result<()> {
+    let expected = match &args.public_key {
+        Some(path) => {
+            let contents = fs::read_to_string(path)
+                .with_context(|| format!("reading public key {}", path.display()))?;
+            Some(
+                public_key_file_from_contents(&contents, timestamp(Utc::now()))
+                    .context("loading public key")?,
+            )
+        }
+        None => None,
+    };
+    // A failure here means the signature itself did not verify (tamper, wrong
+    // key, unsigned bundle) — always fatal.
+    let report = verify_bundle_signature(&args.path, expected.as_ref())
+        .context("verifying bundle signature")?;
+
+    // The signature is cryptographically valid. Whether that is *authoritative*
+    // depends on two further conditions the caller must satisfy explicitly:
+    //   - the signer is pinned (else anyone's key would "verify"), and
+    //   - the signed verdict is PASSED (else a signed FAILED bundle looks green).
+    let verdict_passed = report.verification_result == "PASSED";
+    let mut blockers: Vec<String> = Vec::new();
+    if !report.key_pinned && !args.allow_unpinned {
+        blockers.push(
+            "signer not pinned (pass --public-key <key>, or --allow-unpinned to accept)".to_string(),
+        );
+    }
+    if !verdict_passed && !args.allow_nonpassing {
+        blockers.push(format!(
+            "bundle verdict is {} (pass --allow-nonpassing to accept a non-PASSED bundle)",
+            report.verification_result
+        ));
+    }
+    let authoritative = blockers.is_empty();
+    let key_trust = if report.key_pinned {
+        "PINNED"
+    } else {
+        "SELF-ASSERTED"
+    };
+
+    if args.json {
+        let json = serde_json::json!({
+            "bundle": report.bundle_root,
+            "statement": report.statement_path,
+            "dsse_envelope": report.envelope_path,
+            "key_id": report.key_id,
+            "key_pinned": report.key_pinned,
+            "key_trust": key_trust,
+            "verification_result": report.verification_result,
+            "manifest_digest": report.manifest_digest.prefixed(),
+            "signature_valid": true,
+            "authoritative": authoritative,
+            "blockers": blockers,
+        });
+        println!("{}", serde_json::to_string_pretty(&json)?);
+    } else if authoritative {
+        println!("Pramaan bundle signature VERIFIED (authoritative)");
+        println!("bundle: {}", report.bundle_root.display());
+        println!("dsse_envelope: {}", report.envelope_path.display());
+        println!("key_id: {}", report.key_id);
+        if report.key_pinned {
+            println!("key_trust: PINNED (matched the public key you provided)");
+        } else {
+            println!("key_trust: SELF-ASSERTED (unpinned signer accepted via --allow-unpinned)");
+        }
+        println!("manifest_digest: {}", report.manifest_digest.prefixed());
+        println!("verification_result: {}", report.verification_result);
+    } else {
+        // Do not print the word "verified" as a headline for a non-authoritative
+        // result — that is exactly what a skimming reviewer or CI gate keys on.
+        println!("Pramaan bundle signature is CRYPTOGRAPHICALLY VALID but NOT AUTHORITATIVE");
+        println!("bundle: {}", report.bundle_root.display());
+        println!("key_id: {}", report.key_id);
+        println!("key_trust: {key_trust}");
+        println!("verification_result: {}", report.verification_result);
+        for blocker in &blockers {
+            println!("blocker: {blocker}");
+        }
+    }
+
+    if authoritative {
+        Ok(())
+    } else {
+        anyhow::bail!("signature valid but not authoritative: {}", blockers.join("; "))
     }
 }
 
