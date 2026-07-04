@@ -4831,6 +4831,118 @@ mod tests {
     }
 
     #[test]
+    fn confidence_warns_on_mutation_survivors_with_clean_oracle_evidence() {
+        // Required Phase 28.5 fixture: warning when mutation survivors remain
+        // even though oracle evidence is otherwise clean. This must not be a
+        // hard gate (oracle passed; nothing hit the oracle-integrity or
+        // bundle-integrity gates) but it must not be silently averaged away
+        // to a pass either.
+        let clean_oracle = confidence_stage(
+            "oracle_integrity",
+            StageStatus::Passed,
+            vec!["R-011", "R-014"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mutation_with_survivors = confidence_stage(
+            "mutation_python_mutmut",
+            StageStatus::Failed,
+            vec![],
+            vec!["R-068"],
+            vec![],
+            BTreeMap::from([
+                ("mutants_killed".to_string(), "6".to_string()),
+                ("mutants_total".to_string(), "10".to_string()),
+                ("mutants_survived".to_string(), "4".to_string()),
+            ]),
+        );
+
+        let artifact = build_confidence_artifact(&[clean_oracle, mutation_with_survivors]);
+
+        assert_eq!(artifact.decision, ConfidenceDecision::Warn);
+        assert!(
+            artifact.hard_gates.is_empty(),
+            "clean oracle evidence must not be hard-gated: {:?}",
+            artifact.hard_gates
+        );
+        assert!(artifact
+            .top_risk_drivers
+            .iter()
+            .any(|driver| driver.stage == "mutation_python_mutmut"
+                && driver.risk_ids.contains(&"R-068".to_string())));
+        assert!(artifact
+            .top_confidence_drivers
+            .iter()
+            .any(|driver| driver.stage == "oracle_integrity"));
+        let wilson = artifact
+            .statistical_intervals
+            .iter()
+            .find(|interval| interval.kind == "mutation_kill_rate")
+            .expect("mutation interval recorded even when the stage is not clean");
+        assert!(wilson.conservative_bound_per_million < wilson.estimate_per_million);
+    }
+
+    #[test]
+    fn confidence_warns_on_contradictory_static_pass_with_low_confidence_scope_and_weak_mutation()
+    {
+        // Required Phase 28.5 fixture: contradictory signals where static
+        // checks pass cleanly but claim scope is low-confidence and mutation
+        // evidence is weak (small sample, not a clean kill). None of these
+        // alone triggers a v0.1 hard gate, so the vote must still land on
+        // `warn`, not average the contradiction away to `pass`.
+        let low_confidence_scope = confidence_stage(
+            "claim_scope",
+            StageStatus::Passed,
+            vec![],
+            vec!["R-002"],
+            vec![],
+            BTreeMap::new(),
+        );
+        let weak_mutation = confidence_stage(
+            "mutation_python_mutmut",
+            StageStatus::Passed,
+            vec![],
+            vec!["R-068"],
+            vec![],
+            BTreeMap::from([
+                ("mutants_killed".to_string(), "2".to_string()),
+                ("mutants_total".to_string(), "3".to_string()),
+            ]),
+        );
+        let clean_static = confidence_stage(
+            "static_hallucination",
+            StageStatus::Passed,
+            vec!["R-038"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+
+        let artifact =
+            build_confidence_artifact(&[low_confidence_scope, weak_mutation, clean_static]);
+
+        assert_eq!(artifact.decision, ConfidenceDecision::Warn);
+        assert!(
+            artifact.hard_gates.is_empty(),
+            "no single contradictory signal should be a v0.1 hard gate: {:?}",
+            artifact.hard_gates
+        );
+        assert!(artifact
+            .top_risk_drivers
+            .iter()
+            .any(|driver| driver.stage == "claim_scope"));
+        assert!(artifact
+            .top_risk_drivers
+            .iter()
+            .any(|driver| driver.stage == "mutation_python_mutmut"));
+        assert!(artifact
+            .top_confidence_drivers
+            .iter()
+            .any(|driver| driver.stage == "static_hallucination"));
+    }
+
+    #[test]
     fn confidence_records_wilson_and_rule_of_three_intervals() {
         let mutation = confidence_stage(
             "mutation_python_mutmut",
@@ -4873,6 +4985,60 @@ mod tests {
     }
 
     #[test]
+    fn confidence_passes_on_clean_receipts_with_sufficient_executed_evidence() {
+        // Required Phase 28.5 fixture: pass on clean receipts with enough
+        // executed evidence and no hard gates. Every stage here executed
+        // (nothing skipped/abstained) and passed with no residual risk, so
+        // there is neither a hard gate nor missing-evidence uncertainty to
+        // justify anything other than `pass`.
+        let claim_scope = confidence_stage(
+            "claim_scope",
+            StageStatus::Passed,
+            vec!["R-003"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let oracle = confidence_stage(
+            "oracle_integrity",
+            StageStatus::Passed,
+            vec!["R-011", "R-014"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let sandbox = confidence_stage(
+            "sandbox_setup",
+            StageStatus::Passed,
+            vec!["R-021"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+        let clean_static = confidence_stage(
+            "static_hallucination",
+            StageStatus::Passed,
+            vec!["R-038"],
+            vec![],
+            vec![],
+            BTreeMap::new(),
+        );
+
+        let artifact = build_confidence_artifact(&[claim_scope, oracle, sandbox, clean_static]);
+
+        assert_eq!(artifact.decision, ConfidenceDecision::Pass);
+        assert!(artifact.hard_gates.is_empty());
+        assert!(artifact.skipped_evidence.is_empty());
+        assert!(artifact
+            .votes
+            .iter()
+            .all(|vote| vote.vote == ConfidenceVoteKind::Safe));
+        assert_eq!(artifact.receipt_count, 4);
+        assert!(render_confidence_markdown(&artifact).contains("not a proof"));
+        assert_confidence_artifact_matches_schema(&artifact);
+    }
+
+    #[test]
     fn confidence_hard_gates_critical_path_and_attestation_metadata() {
         let unsupported_critical_path = confidence_stage(
             "differential_fuzz",
@@ -4904,6 +5070,123 @@ mod tests {
         assert_eq!(artifact.decision, ConfidenceDecision::Fail);
         assert!(gate_ids.contains("HG-CRITICAL-PATH-001"));
         assert!(gate_ids.contains("HG-ATTESTATION-001"));
+    }
+
+    #[test]
+    fn confidence_does_not_triple_count_correlated_test_quality_evidence() {
+        // Required Phase 28.5 fixture: oracle, mutation, and property/fuzz
+        // evidence share fixtures and issue scope (they are all reacting to
+        // the same underlying weak/changed test), so the vote must not treat
+        // three correlated receipts as three independent risk signals.
+        //
+        // All three receipts here report on the exact same weakened test:
+        // oracle integrity flags the weakened assertion directly (R-014),
+        // mutation flags the mutant that assertion should have killed
+        // (R-068), and property/fuzz flags the same behavior surviving a
+        // generated counterexample (R-073). This is one signal observed
+        // three ways, not three independent pieces of evidence.
+        let oracle_flags_weak_assertion = confidence_stage(
+            "oracle_integrity",
+            StageStatus::Failed,
+            vec![],
+            vec!["R-014"],
+            vec![],
+            BTreeMap::new(),
+        );
+        let mutation_flags_same_test = confidence_stage(
+            "mutation_python_mutmut",
+            StageStatus::Failed,
+            vec![],
+            vec!["R-068"],
+            vec![],
+            BTreeMap::from([
+                ("mutants_killed".to_string(), "9".to_string()),
+                ("mutants_total".to_string(), "10".to_string()),
+            ]),
+        );
+        let fuzz_flags_same_test = confidence_stage(
+            "differential_fuzz",
+            StageStatus::Failed,
+            vec![],
+            vec!["R-073"],
+            vec![],
+            BTreeMap::new(),
+        );
+
+        let oracle_alone =
+            build_confidence_artifact(std::slice::from_ref(&oracle_flags_weak_assertion));
+        let oracle_plus_mutation = build_confidence_artifact(&[
+            oracle_flags_weak_assertion.clone(),
+            mutation_flags_same_test.clone(),
+        ]);
+        let oracle_plus_mutation_plus_fuzz = build_confidence_artifact(&[
+            oracle_flags_weak_assertion.clone(),
+            mutation_flags_same_test.clone(),
+            fuzz_flags_same_test.clone(),
+        ]);
+
+        // All three receipts must land in the same dependency cluster with a
+        // shared, sub-100% discount — the mechanism that is supposed to
+        // prevent triple-counting.
+        let test_quality_cluster = oracle_plus_mutation_plus_fuzz
+            .dependency_clusters
+            .iter()
+            .find(|cluster| cluster.id == "test_quality")
+            .expect("oracle/mutation/fuzz share the test_quality cluster");
+        assert_eq!(
+            BTreeSet::from_iter(test_quality_cluster.stages.iter().cloned()),
+            BTreeSet::from([
+                "oracle_integrity".to_string(),
+                "mutation_python_mutmut".to_string(),
+                "differential_fuzz".to_string(),
+            ])
+        );
+        assert!(test_quality_cluster.dependency_discount_percent < 100);
+
+        // The core anti-triple-counting property: each additional correlated
+        // vote on the *same* underlying signal must add much less marginal
+        // residual risk than the first (undiscounted) vote did. Before the
+        // dependency-discount fix, the flat +80 risk-point floor in the
+        // risky-vote branch was not discounted at all, so the 2nd and 3rd
+        // correlated stage each contributed nearly as much marginal risk as
+        // an independent signal (marginal residual_risk_score +13, +14 out
+        // of 100 with the bug present, vs. +9, +10 once the floor is
+        // discounted the same way as the weight). Pin exact values so this
+        // regresses loudly if the discount is dropped again.
+        //
+        // Note: receipts are aggregated in stage-name sort order, so
+        // `differential_fuzz` (first alphabetically) is the "first-seen,
+        // full weight" vote here, and `oracle_integrity` (last) is the most
+        // discounted — the property under test does not depend on which
+        // stage happens to go first.
+        assert_eq!(oracle_alone.residual_risk_score, 63);
+        let second_marginal = i32::from(oracle_plus_mutation.residual_risk_score)
+            - i32::from(oracle_alone.residual_risk_score);
+        let third_marginal = i32::from(oracle_plus_mutation_plus_fuzz.residual_risk_score)
+            - i32::from(oracle_plus_mutation.residual_risk_score);
+
+        assert_eq!(
+            second_marginal, 9,
+            "2nd correlated vote's marginal residual risk must be discounted, not equal to an independent signal"
+        );
+        assert_eq!(
+            third_marginal, 10,
+            "3rd correlated vote's marginal residual risk must be discounted, not equal to an independent signal"
+        );
+        assert!(
+            second_marginal < 13 && third_marginal < 13,
+            "marginal risk of correlated votes ({second_marginal}, {third_marginal}) must stay well below the \
+             undiscounted +13/+14 an un-fixed flat floor would add (this is the exact regression this fixture guards)"
+        );
+
+        // And the full 3-stage correlated artifact must never reach what
+        // treating all three as fully independent signals would produce.
+        let naive_independent_triple = i32::from(oracle_alone.residual_risk_score) * 3;
+        assert!(
+            i32::from(oracle_plus_mutation_plus_fuzz.residual_risk_score) < naive_independent_triple,
+            "correlated evidence ({}) must not reach naive independent triple-counting ({naive_independent_triple})",
+            oracle_plus_mutation_plus_fuzz.residual_risk_score
+        );
     }
 
     #[test]
@@ -5578,5 +5861,56 @@ fn rust_parser_subset() {
         receipt.limitations.clear();
         receipt.metadata = metadata;
         receipt
+    }
+
+    /// Validates a freshly built [`ConfidenceArtifact`] against
+    /// `schemas/confidence.schema.json` using the same required-field and
+    /// enum-membership checks as
+    /// `confidence_schema_fixture_validation_covers_required_fields_and_enums`,
+    /// applied to a live artifact instead of the static example fixture.
+    fn assert_confidence_artifact_matches_schema(artifact: &ConfidenceArtifact) {
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../schemas/confidence.schema.json"))
+                .expect("confidence schema parses");
+        let value = serde_json::to_value(artifact).expect("confidence artifact serializes");
+
+        for field in schema["required"]
+            .as_array()
+            .expect("schema required array")
+        {
+            let field = field.as_str().expect("required field name");
+            assert!(
+                value.get(field).is_some(),
+                "emitted confidence artifact is missing required field {field}"
+            );
+        }
+
+        let decision_enum = schema["properties"]["decision"]["enum"]
+            .as_array()
+            .expect("decision enum");
+        assert!(
+            decision_enum.contains(&value["decision"]),
+            "decision {} is not one of the schema enum values {:?}",
+            value["decision"],
+            decision_enum
+        );
+
+        let vote_enum = schema["$defs"]["vote"]["properties"]["vote"]["enum"]
+            .as_array()
+            .expect("vote enum");
+        for vote in value["votes"].as_array().expect("votes array") {
+            assert!(
+                vote_enum.contains(&vote["vote"]),
+                "vote {} is not one of the schema enum values {:?}",
+                vote["vote"],
+                vote_enum
+            );
+        }
+
+        assert_eq!(value["schema_version"], schema["properties"]["schema_version"]["const"]);
+        assert_eq!(
+            value["algorithm_version"],
+            schema["properties"]["algorithm_version"]["const"]
+        );
     }
 }
