@@ -3,11 +3,15 @@
 Pramaan is an evidence gate for AI-authored code changes. Coding agents should
 run the gate before claiming that a task is done.
 
+This file covers using Pramaan's done-gate on your own changes. For the rules
+on contributing to Pramaan itself (quality bars, honesty gates, backlog,
+improvement cycles), see [CLAUDE.md](CLAUDE.md).
+
 ## Required Gate
 
 Use:
 
-```powershell
+```sh
 pramaan agent done-gate --base <base-ref> --head <head-ref> --out target/pramaan-agent
 ```
 
@@ -34,7 +38,7 @@ recorded in the bundle once reviewer-override capture is enabled.
 
 If a bundle already exists, use:
 
-```powershell
+```sh
 pramaan agent explain --bundle target/pramaan-agent
 ```
 
