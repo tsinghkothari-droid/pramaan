@@ -215,7 +215,7 @@ unfinished task family below into an executable GSD phase.
 | Phase 26.5 | Agent adoption | `pramaan agent done-gate`, agent decision schema, `AGENTS.md`, Claude Code hook/command templates, and blocked-agent fixtures. |
 | Phase 27 | P1 hardening | Parser-backed subset oracle extractors for Python, TypeScript, and Rust with negative fixtures and honest residual full-AST split. |
 | Phase 27.1 | P1 hardening split | Parser-version evidence, unsupported-syntax metadata, disagreement reporting fields, and full-AST dependency decisions; full compiler integrations remain split. |
-| Phase 27.2 | P1 hardening split | Planned first compiler/parser AST implementation slice, starting with Python AST subprocess evidence. |
+| Phase 27.2 | P1 hardening split | Shipped first compiler/parser AST implementation slice: Python `ast`-module subprocess evidence with fail-closed fallback to the subset parser; TypeScript and Rust full-AST remain a Phase 36 candidate. |
 | Phase 28 | P1 hardening | Recorded-case replay CLI contracts for differential fuzz evidence, with real harness execution split honestly. |
 | Phase 28.1 | P1 hardening split | First bounded Hypothesis and fast-check generated-harness execution path with tool-version/raw-output evidence; Phase 28.15 owns review-found verdict/timeout/truthfulness gaps. |
 | Phase 28.15 | P1 corrective review gate | Completed truthfulness repair for harness failure promotion, real timeout enforcement, structured harness-error receipts, JS evaluation safety, and clearer tool-generated count metadata. |
@@ -305,7 +305,7 @@ Public Alpha blockers:
 - [x] Add parser-version evidence, unsupported-syntax metadata, disagreement
   reporting fields, and dependency decision docs for Python, TypeScript, and
   Rust.
-- [ ] Phase 27.2: add a first full compiler/parser AST integration slice,
+- [x] Phase 27.2: add a first full compiler/parser AST integration slice,
   starting with Python AST subprocess evidence while keeping TypeScript and Rust
   subset claims explicit.
 - [x] Add local/offline VSA and in-toto attestation evidence, while keeping
@@ -593,9 +593,11 @@ AI-authored PRs to prove theirs.
   visible in `oracle-diff.json`.
 - [x] Add dependency decision docs and metadata fixtures for decorators,
   generated tests, TypeScript computed names, and Rust macro-generated tests.
-- [ ] Phase 27.2: add full compiler/parser AST integration with
-  subprocess/dependency pinning, starting with Python AST; current v0.1 remains
-  a parser-backed subset, not a full-AST proof.
+- [x] Phase 27.2: add full compiler/parser AST integration with
+  subprocess/dependency pinning, starting with Python AST (stdlib `ast`
+  module only, no pip dependency, fails closed to the subset parser); current
+  v0.1 covers Python only -- TypeScript and Rust remain a parser-backed
+  subset, not a full-AST proof.
 
 ## P1: Mutation Adapters
 

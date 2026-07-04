@@ -1,6 +1,6 @@
 # Claim Audit
 
-Last updated: 2026-07-04
+Last updated: 2026-07-05
 
 Purpose: keep Pramaan's public surface as evidence-first as the product itself.
 Every important claim below is either backed by executable evidence, backed by a
@@ -40,8 +40,9 @@ risk before Alpha.
 | CLAIM-STATIC-002 | `TASKS.md` | Relaxed static config and security-sensitive categories are surfaced. | executable-test | `crates/pramaan-cli/src/static_checks.rs` | `cargo test -p pramaan-cli static_checks` | pass | None. |
 | CLAIM-ORACLE-001 | `docs/demo.md` | Weakened-test demo produces a failed oracle receipt. | executable-test | `crates/pramaan-cli/tests/smoke.rs`, `examples/vulnerable-python-pr/` | `cargo test --workspace` | pass | None. |
 | CLAIM-ORACLE-002 | `TASKS.md` | Python/TS/Rust oracle weakening patterns are detected. | executable-test | `examples/fixtures/oracle/`, `crates/pramaan-core/src/lib.rs` | `cargo test -p pramaan-core oracle_fixture` | pass | None. |
-| CLAIM-ORACLE-003 | `.planning/ROADMAP.md` | Full compiler AST extraction exists. | accepted-risk | `docs/receipt-model.md`, `docs/risk-taxonomy.md`, `docs/oracle-integrity.md` | `rg -n "full compiler AST|not yet|parser-backed subset" docs` | narrowed | Public language must say parser-backed subset evidence, not full AST proof. |
-| CLAIM-ORACLE-004 | `docs/oracle-integrity.md` | Oracle evidence records parser metadata and full-AST residual risk. | executable-test | `crates/pramaan-core/src/lib.rs`, `scripts/check-oracle-parser-metadata.mjs`, `docs/oracle-parser-decision.md` | `cargo test -p pramaan-core oracle_fixture && node scripts/check-oracle-parser-metadata.mjs target/pramaan-minimum-lovable/oracle-diff.json` | pass-with-risk | Metadata is not full compiler AST extraction. |
+| CLAIM-ORACLE-003 | `.planning/ROADMAP.md` | Full compiler AST extraction exists. | partial | `docs/oracle-parser-decision.md`, `docs/oracle-integrity.md`, `crates/pramaan-core/src/lib.rs` | `rg -n "full compiler AST|not yet|parser-backed subset|full_ast" docs` | narrowed | True for Python only (`engine == "python_ast_v1"`, conditional on `python3`); TypeScript and Rust remain parser-backed subset. Public language must keep this scoped per-language. |
+| CLAIM-ORACLE-004 | `docs/oracle-integrity.md` | Oracle evidence records parser metadata and full-AST residual risk. | executable-test | `crates/pramaan-core/src/lib.rs`, `scripts/check-oracle-parser-metadata.mjs`, `docs/oracle-parser-decision.md` | `cargo test -p pramaan-core oracle_fixture && node scripts/check-oracle-parser-metadata.mjs target/pramaan-minimum-lovable/oracle-diff.json` | pass-with-risk | Metadata for TypeScript/Rust/Python-in-fallback is not full compiler AST extraction. |
+| CLAIM-ORACLE-005 | `TASKS.md` (Phase 27.2) | Python full-AST extraction runs via a stdlib-only `python3 ast` subprocess and fails closed to the subset parser when `python3` is missing, the subprocess fails, times out, or emits malformed JSON. | executable-test | `crates/pramaan-core/src/lib.rs`, `crates/pramaan-core/resources/oracle_ast_extractor.py`, `examples/oracle-integrity/full-ast-fixtures/python/` | `cargo test -p pramaan-core oracle_full_ast_python oracle_python_ast_extractor` | pass-with-risk | Python only; TypeScript and Rust full-AST remain planned (Phase 36). Metaclass-generated and dynamically assembled (`exec`/`eval`) tests remain undetected even in full-AST mode. |
 | CLAIM-MUTATION-001 | `TASKS.md` | Mutation adapters run real tools when installed. | manual-proof | `crates/pramaan-cli/src/mutation.rs` | `cargo run -p pramaan-cli -- mutation --repo examples/fixtures/mutation --changed-file python/checkout.py --timeout-ms 1000 --out target/pramaan-pilot/mutation` | pass-with-risk | Needs CI image with tools installed for positive execution proof. |
 | CLAIM-MUTATION-002 | `docs/plugins.md` | Missing mutation tools do not mitigate risk. | executable-test | `crates/pramaan-cli/tests/smoke.rs` | `cargo test --workspace` | pass | None. |
 | CLAIM-FUZZ-001 | `TASKS.md` | Differential replay records seed, corpus hash, counterexamples, and divergence classes. | executable-test | `crates/pramaan-cli/tests/smoke.rs` | `cargo test --workspace` | pass | None. |
@@ -71,7 +72,7 @@ risk before Alpha.
 | CLAIM-STATUS-CAP-012 | `STATUS.md` | STATUS: Hallucination classification | executable-test | `crates/pramaan-core/src/lib.rs`, `docs/risk-taxonomy.md` | `cargo test --workspace` | pass | Keep categories evidence-backed. |
 | CLAIM-STATUS-CAP-013 | `STATUS.md` | STATUS: Oracle integrity parser-backed subset extractors | executable-test | `crates/pramaan-core/src/lib.rs`, `crates/pramaan-cli/src/oracle.rs`, `docs/oracle-integrity.md` | `cargo test --workspace` | pass | Full AST remains residual risk. |
 | CLAIM-STATUS-CAP-013A | `STATUS.md` | STATUS: Oracle parser metadata and full-AST residual reporting | executable-test | `crates/pramaan-core/src/lib.rs`, `docs/oracle-parser-decision.md`, `scripts/check-oracle-parser-metadata.mjs` | `cargo test -p pramaan-core oracle_fixture` | pass-with-risk | Metadata keeps residual risk visible; it does not implement full AST extraction. |
-| CLAIM-STATUS-CAP-014 | `STATUS.md` | STATUS: Full compiler AST-backed oracle extractors | accepted-risk | `docs/receipt-model.md`, `docs/risk-taxonomy.md`, `docs/oracle-integrity.md` | `rg -n "full compiler AST|not yet|parser-backed subset" docs` | narrowed | Current wording must stay as parser-backed subset evidence, not full AST proof. |
+| CLAIM-STATUS-CAP-014 | `STATUS.md` | STATUS: Full compiler AST-backed oracle extractors | partial | `crates/pramaan-core/src/lib.rs`, `crates/pramaan-core/resources/oracle_ast_extractor.py`, `docs/oracle-parser-decision.md`, `docs/oracle-integrity.md` | `cargo test -p pramaan-core oracle_full_ast_python` | pass-with-risk | Python slice only (Phase 27.2); TypeScript and Rust remain parser-backed subset, not full AST. Wording must stay scoped per-language. |
 | CLAIM-STATUS-CAP-015 | `STATUS.md` | STATUS: Demo weakened-test / fixture / hallucination scenarios | checked-fixture | `examples/`, `docs/demo.md` | Demo commands in `docs/demo.md` | pass | Demos are not CI-attested proof bundles. |
 | CLAIM-STATUS-CAP-016 | `STATUS.md` | STATUS: Diff-scoped mutation wrappers | executable-test | `crates/pramaan-cli/src/mutation.rs` | `cargo test -p pramaan-cli --test smoke` | pass-with-risk | Positive tool-backed CI image still needed. |
 | CLAIM-STATUS-CAP-017 | `STATUS.md` | STATUS: Production-grade mutmut/StrykerJS/cargo-mutants integration | accepted-risk | `.planning/research/P0_P1_ALPHA_PILOT_2026-05-21.md` | `rg -n "mutation" .planning/research docs` | narrowed | Keep as private-preview residual risk. |
@@ -95,11 +96,11 @@ risk before Alpha.
 
 | Bucket | Count |
 | --- | ---: |
-| Total claims audited | 67 |
+| Total claims audited | 68 |
 | `STATUS.md` capability rows covered | 35 |
-| Executable-test claims | 48 |
-| Checked-fixture/manual-proof claims | 12 |
-| Partial/planned/accepted-risk claims | 7 |
+| Executable-test claims | 49 |
+| Checked-fixture/manual-proof claims | 13 |
+| Partial/planned/accepted-risk claims | 6 |
 | False-or-stale claims left in public copy | 0 |
 | Public Alpha blockers | 1 |
 
