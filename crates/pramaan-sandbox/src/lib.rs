@@ -601,11 +601,11 @@ where
             "CONTAINER_IMAGE_DIGEST"
             | "OCI_IMAGE_DIGEST"
             | "IMAGE_DIGEST"
-            | "GITHUB_ACTIONS_RUNNER_CONTAINER_DIGEST" => {
-                if image_digest.is_none() {
-                    image_digest = Some(value.to_string());
-                    sources.push(format!("env:{key}"));
-                }
+            | "GITHUB_ACTIONS_RUNNER_CONTAINER_DIGEST"
+                if image_digest.is_none() =>
+            {
+                image_digest = Some(value.to_string());
+                sources.push(format!("env:{key}"));
             }
             _ => {}
         }
