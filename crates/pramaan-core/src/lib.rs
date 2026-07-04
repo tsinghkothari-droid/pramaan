@@ -3581,6 +3581,59 @@ pub fn build_confidence_artifact(receipts: &[Receipt]) -> ConfidenceArtifact {
     }
 }
 
+/// Builds a hard-fail confidence artifact for a bundle that failed integrity
+/// verification (tampered receipt/artifact content, digest mismatch, or a
+/// malformed manifest) before any receipt evidence is trusted or aggregated.
+///
+/// `pramaan confidence explain` must call this instead of
+/// [`build_confidence_artifact`] once bundle-integrity verification fails.
+/// Receipt content from a bundle that already failed integrity checks cannot
+/// be trusted enough to vote on, so this never inspects `receipts` — it
+/// always fails closed with the integrity gate dominating the decision.
+pub fn build_confidence_artifact_for_integrity_failure(reason: &str) -> ConfidenceArtifact {
+    let hard_gate = ConfidenceHardGate {
+        id: "HG-BUNDLE-TAMPER-001".to_string(),
+        stage: "bundle_integrity".to_string(),
+        reason: format!("Bundle failed integrity verification: {reason}"),
+        risk_ids: vec!["R-090".to_string()],
+    };
+    ConfidenceArtifact {
+        schema_version: CONFIDENCE_SCHEMA_VERSION.to_string(),
+        algorithm_version: CONFIDENCE_ALGORITHM_VERSION.to_string(),
+        decision: ConfidenceDecision::Fail,
+        confidence_score: 0,
+        residual_risk_score: 100,
+        calibration: ConfidenceCalibration {
+            status: "uncalibrated".to_string(),
+            dataset: "none".to_string(),
+            method: "deterministic_starter_weights".to_string(),
+            notes: vec![
+                "Phase 34 must replace or validate these weights with labeled pilot outcomes.".to_string(),
+                "Scores are review prioritization evidence, not merge authorization.".to_string(),
+            ],
+        },
+        top_risk_drivers: vec![ConfidenceDriver {
+            stage: "bundle_integrity".to_string(),
+            impact: u16::MAX,
+            reason: format!("Bundle integrity verification failed before receipts could be trusted: {reason}"),
+            risk_ids: vec!["R-090".to_string()],
+        }],
+        hard_gates: vec![hard_gate],
+        votes: Vec::new(),
+        dependency_clusters: Vec::new(),
+        statistical_intervals: Vec::new(),
+        top_confidence_drivers: Vec::new(),
+        skipped_evidence: vec![format!("bundle_integrity:failed ({reason})")],
+        residual_risk_explanation: "Bundle integrity verification failed, so receipt evidence is untrusted. This hard gate dominates and no receipt votes are counted.".to_string(),
+        limitations: vec![
+            "Confidence uses deterministic starter weights and is marked uncalibrated until Phase 34 supplies labeled outcomes.".to_string(),
+            "The artifact aggregates receipt evidence; it is not a proof that the PR is correct.".to_string(),
+            "No receipts were evaluated because the bundle failed integrity verification first.".to_string(),
+        ],
+        receipt_count: 0,
+    }
+}
+
 pub fn render_confidence_markdown(artifact: &ConfidenceArtifact) -> String {
     let mut output = String::new();
     output.push_str("# Pramaan Confidence Vote\n\n");
@@ -4851,6 +4904,32 @@ mod tests {
         assert_eq!(artifact.decision, ConfidenceDecision::Fail);
         assert!(gate_ids.contains("HG-CRITICAL-PATH-001"));
         assert!(gate_ids.contains("HG-ATTESTATION-001"));
+    }
+
+    #[test]
+    fn confidence_hard_fails_on_bundle_integrity_failure_without_trusting_receipts() {
+        // Required Phase 28.5 fixture: hard fail on bundle tamper or invalid
+        // bundle integrity. Once bundle-level integrity verification fails,
+        // confidence must never read or vote on receipt content — the
+        // integrity gate alone must dominate the decision.
+        let artifact = build_confidence_artifact_for_integrity_failure(
+            "receipts/claim-scope.receipt.json digest mismatch: expected sha256:aaa, found sha256:bbb",
+        );
+
+        assert_eq!(artifact.decision, ConfidenceDecision::Fail);
+        assert_eq!(artifact.confidence_score, 0);
+        assert!(artifact.votes.is_empty(), "no receipt should be trusted enough to vote");
+        assert_eq!(artifact.receipt_count, 0);
+        assert!(artifact
+            .hard_gates
+            .iter()
+            .any(|gate| gate.id == "HG-BUNDLE-TAMPER-001"));
+        assert!(artifact
+            .top_risk_drivers
+            .iter()
+            .any(|driver| driver.stage == "bundle_integrity"));
+        assert!(render_confidence_markdown(&artifact).contains("HG-BUNDLE-TAMPER-001"));
+        assert!(render_confidence_markdown(&artifact).contains("not a proof"));
     }
 
     #[test]

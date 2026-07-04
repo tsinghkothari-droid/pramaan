@@ -985,6 +985,122 @@ fn bundle_verify_fails_when_artifact_is_tampered() {
 }
 
 #[test]
+fn confidence_explain_hard_fails_on_tampered_bundle() {
+    // Required Phase 28.5 fixture: hard fail on bundle tamper or invalid
+    // bundle integrity. `confidence explain` must never vote on receipt
+    // content once the bundle's own hash-linked integrity is broken.
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let out = workspace
+        .join("target")
+        .join("pramaan-confidence-tamper-tests")
+        .join(format!("{}", std::process::id()));
+
+    if out.exists() {
+        fs::remove_dir_all(&out).expect("clean tamper output");
+    }
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pramaan"))
+        .current_dir(&workspace)
+        .args([
+            "verify",
+            "--base",
+            "HEAD",
+            "--head",
+            "HEAD",
+            "--out",
+            out.to_str().expect("utf-8 output path"),
+            "--skip-stage",
+            "static_checks",
+            "--skip-stage",
+            "oracle",
+            "--skip-stage",
+            "fuzz",
+        ])
+        .output()
+        .expect("run pramaan verify");
+    assert!(
+        output.status.success(),
+        "verify failed\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let receipt_path = out.join("receipts").join("claim-scope.receipt.json");
+    let original = fs::read(&receipt_path).expect("read receipt before tamper");
+
+    // Flip one byte inside the receipt body (not just rewrite it wholesale)
+    // to prove the manifest's per-file digest, not just JSON well-formedness,
+    // is what confidence relies on.
+    let mut tampered = original.clone();
+    let flip_at = tampered
+        .iter()
+        .position(|byte| byte.is_ascii_alphanumeric())
+        .expect("receipt has at least one alphanumeric byte");
+    tampered[flip_at] = if tampered[flip_at] == b'a' { b'b' } else { b'a' };
+    fs::write(&receipt_path, &tampered).expect("tamper receipt byte");
+
+    // Sanity: bundle verify independently agrees this bundle is broken.
+    let bundle_verify = Command::new(env!("CARGO_BIN_EXE_pramaan"))
+        .current_dir(&workspace)
+        .args(["bundle", "verify", out.to_str().expect("utf-8 output path")])
+        .output()
+        .expect("run pramaan bundle verify on tampered bundle");
+    assert!(
+        !bundle_verify.status.success(),
+        "bundle verify should reject the tampered receipt byte"
+    );
+
+    let confidence_output = Command::new(env!("CARGO_BIN_EXE_pramaan"))
+        .current_dir(&workspace)
+        .args([
+            "confidence",
+            "explain",
+            out.to_str().expect("utf-8 output path"),
+        ])
+        .output()
+        .expect("run pramaan confidence explain on tampered bundle");
+    assert!(
+        confidence_output.status.success(),
+        "confidence explain is descriptive and should still exit 0\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&confidence_output.stdout),
+        String::from_utf8_lossy(&confidence_output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&confidence_output.stdout);
+    assert!(
+        stdout.contains("decision: fail"),
+        "tampered bundle must report a hard fail decision: {stdout}"
+    );
+
+    let confidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(out.join("confidence.json")).expect("read confidence json"),
+    )
+    .expect("confidence json parses");
+    assert_eq!(confidence["decision"], "fail");
+    assert_eq!(confidence["receipt_count"], 0);
+    assert!(
+        confidence["hard_gates"]
+            .as_array()
+            .expect("hard gates array")
+            .iter()
+            .any(|gate| gate["id"] == "HG-BUNDLE-TAMPER-001"),
+        "tamper hard gate must dominate the decision: {confidence}"
+    );
+    assert!(
+        confidence["votes"]
+            .as_array()
+            .expect("votes array")
+            .is_empty(),
+        "no receipt votes should be counted once integrity fails: {confidence}"
+    );
+
+    fs::write(&receipt_path, &original).expect("restore receipt for cleanup");
+}
+
+#[test]
 fn bundle_export_redacted_scrubs_sensitive_bundle_copy() {
     let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
