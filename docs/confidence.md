@@ -34,6 +34,24 @@ calibration.
 5. Penalize skipped and not-applicable stages as uncertainty.
 6. Add statistical notes where receipts expose enough metadata.
 
+## De-Correlation Rule
+
+Oracle, mutation, and property/fuzz receipts share fixtures and issue scope:
+a single weakened or missing test can surface as an oracle-integrity failure,
+a surviving mutant, and a failed generated counterexample all at once. Those
+three receipts are one signal observed three ways, not three independent
+pieces of evidence, so every part of a risky vote's score contribution — both
+the weight term and the fixed floor — is scaled by the same
+`dependency_discount_percent` used for that receipt's cluster and position.
+The first receipt seen in a cluster (by stage-name sort order) keeps its full
+weight; every subsequent receipt in the same cluster is discounted, and nets
+out to a smaller marginal risk contribution than the first. This is exercised
+directly by
+`confidence_does_not_triple_count_correlated_test_quality_evidence` in
+`crates/pramaan-core/src/lib.rs`, which pins the exact discounted marginal
+values so a regression that re-introduces an undiscounted component fails
+loudly instead of silently inflating risk for correlated evidence.
+
 ## Hard Gates
 
 Hard gates dominate the final decision and cannot be averaged away. v0.1
@@ -47,9 +65,26 @@ detects:
 - unsupported or unexecuted critical evidence paths such as required
   property/fuzz execution for a high-risk diff;
 - explicitly untrusted plugin provenance;
-- stages that exhausted their maximum evidence budget.
+- stages that exhausted their maximum evidence budget;
+- the bundle itself failing hash-linked integrity verification
+  (`HG-BUNDLE-TAMPER-001`) — see "Bundle Integrity Comes Before Voting" below.
 
 If a hard gate fires, the decision is `fail` even if other stages look clean.
+
+## Bundle Integrity Comes Before Voting
+
+`pramaan confidence explain` runs `pramaan-bundle`'s manifest/digest
+verification (the same check `pramaan bundle verify` performs) before it
+reads a single receipt. If that check fails — a tampered receipt byte, a
+forged risk reference, a rewritten status, or any other digest mismatch —
+confidence never reads or votes on receipt content from that bundle. It
+instead emits a dedicated hard-fail artifact (`HG-BUNDLE-TAMPER-001`, zero
+votes, `receipt_count: 0`) and does not rewrite the bundle manifest, so a
+bundle that already failed integrity is never silently re-hashed into a
+falsely "healed" one. `confidence explain` still exits `0` (it is a
+descriptive command, matching its behavior for any other `fail` decision);
+the tamper is reported through the artifact's `decision` field and hard gate,
+plus a stderr line naming the integrity error.
 
 ## Statistical Notes
 
