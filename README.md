@@ -11,8 +11,9 @@ trust.
 Pramaan turns an AI-generated code change into an auditable proof bundle:
 structured receipts, execution evidence, risk IDs, replay data, and
 hash-linked artifacts that show what was checked and what still needs human
-judgment. Sigstore/in-toto signing is on the roadmap; local hash-integrity
-verification exists today.
+judgment. Native offline Ed25519 + DSSE signing and verification of that
+bundle exist today; keyless/OIDC signing (Sigstore/Fulcio, Rekor transparency
+log, CI-backed identity) is on the roadmap.
 
 It does not sell the fantasy that a tool can prove arbitrary software correct.
 It solves the real problem engineering teams face every day:
@@ -66,6 +67,36 @@ bind to changed behavior. Missing tools and rejected probes remain visible
 residual risk.
 
 See [STATUS.md](STATUS.md) for the ground-truth feature matrix.
+
+## Signing (works today)
+
+Proof bundles can be signed and verified offline with a native Ed25519 key —
+no network, no OIDC, no third party required:
+
+```bash
+pramaan key generate --out-dir . --name pramaan-signing-key
+pramaan bundle sign target/pramaan --key pramaan-signing-key.json
+pramaan bundle verify-signature target/pramaan --public-key pramaan-signing-key.pub.json
+```
+
+`bundle sign` binds a spec-pure DSSE v1 envelope to the bundle's in-toto
+statement and records the signing metadata inside `bundle.manifest.json`, so
+the signature is itself covered by the manifest's tamper-evident digest.
+`bundle verify-signature` checks bundle hash integrity, that the statement
+binds to the manifest verdict, and a strict Ed25519 signature over the DSSE
+payload. It reports the signature as **authoritative** (exit 0) only when the
+signer is pinned via `--public-key` **and** the bundle's `verification_result`
+is `PASSED`. An unpinned signature — or a signed `FAILED`/`WARNING` bundle — is
+reported as cryptographically valid but **not authoritative**, with the
+blockers listed, and exits non-zero, so a `verify-signature && deploy` step
+cannot mistake it for a green result. Either requirement can be waived
+explicitly with `--allow-unpinned` / `--allow-nonpassing`.
+
+Public/private keys are emitted as SPKI/PKCS#8 PEM, so a third party can also
+verify the envelope with `cosign verify-blob-attestation`. See
+[docs/signing.md](docs/signing.md) for the full guide, the security model, and
+what is still planned (Sigstore/Fulcio keyless signing, Rekor transparency
+log, CI-backed identity).
 
 ## Operator Docs
 
@@ -170,7 +201,8 @@ The next layer of the developer toolchain needs to be:
 - **execution-grounded**: checks run against real base/head code, not only prose;
 - **risk-aware**: the output says what remains dangerous;
 - **replayable**: failures and fuzz cases can be reproduced;
-- **signable**: evidence is hash-linked today and designed for future signing;
+- **signable**: bundles can be signed offline today with a native Ed25519 key
+  and verified without any network access;
 - **honest**: no false claim of full correctness.
 
 Pramaan is built as that layer.
@@ -255,8 +287,11 @@ This is how Pramaan catches "the bug is fixed, but nearby behavior changed."
 ### Signed Proof Bundles
 
 Receipts and artifacts are collected into a bundle manifest. The bundle can be
-verified for hash integrity today and is prepared for future Sigstore, GitHub
-artifact attestation, and in-toto/SLSA-style provenance flows.
+verified for hash integrity today, and it can be signed offline with a native
+Ed25519 key into a spec-pure DSSE envelope over its in-toto statement — see
+[Signing (works today)](#signing-works-today) below. Sigstore/OIDC keyless
+signing, GitHub artifact attestation, and Rekor-backed provenance remain
+planned.
 
 ## Non-Goals
 

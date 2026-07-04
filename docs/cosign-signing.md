@@ -5,6 +5,14 @@ Pramaan's current production-signing boundary is deliberately conservative.
 `pramaan bundle cosign-plan <bundle>` adds a readiness artifact for the next
 production signing step, but it does not itself prove CI identity.
 
+This page is about that readiness plan, not about actually signing anything.
+If you want a real, offline-verifiable signature over a bundle today, use
+native Ed25519 signing instead — see [Signing and Offline
+Attestation](signing.md). Native signing also emits SPKI/PKCS#8 PEM keys, so
+its DSSE envelope can be verified with `cosign verify-blob-attestation`
+without waiting for keyless/OIDC support (see [Cosign
+interop](signing.md#cosign-interop)).
+
 Example:
 
 ```powershell

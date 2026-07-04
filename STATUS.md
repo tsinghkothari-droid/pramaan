@@ -21,9 +21,10 @@ Status labels:
 | Rust workspace and CLI skeleton | Implemented | `Cargo.toml`, `crates/pramaan-cli/src/main.rs` | `cargo build --workspace` |
 | Receipt model with risk IDs and artifact refs | Implemented | `crates/pramaan-core/src/lib.rs`, `schemas/receipt.schema.json` | `cargo test --workspace` |
 | Bundle manifest and hash-integrity verification | Implemented | `crates/pramaan-bundle/src/lib.rs` | `cargo test -p pramaan-bundle` |
+| Native offline Ed25519 DSSE bundle signing + verification | Implemented | `crates/pramaan-bundle/src/signing.rs`, `pramaan bundle sign`/`verify-signature` | `cargo test -p pramaan-bundle` |
 | Real Sigstore/cosign keyless signing | Planned | `docs/attestation.md`, roadmap Phase 14/Phase 20+ | Not implemented yet |
 | Cosign signing readiness plan | Partial | `crates/pramaan-cli/src/main.rs`, `docs/cosign-signing.md` | `pramaan bundle cosign-plan <bundle>` |
-| in-toto/SLSA-compatible statement output | Planned | `docs/attestation.md`, roadmap Phase 14 | Not implemented yet |
+| in-toto/SLSA-compatible statement output | Implemented | `crates/pramaan-bundle/src/lib.rs`, `docs/attestation.md` | `pramaan bundle sign <bundle> --key <key>` then `pramaan bundle verify-signature <bundle>` |
 | Sandbox base/head git worktrees | Implemented | `crates/pramaan-sandbox/src/lib.rs` | `cargo test -p pramaan-sandbox` |
 | Container/OCI sandbox enforcement | Planned | `TASKS.md`, Phase 21 | Not implemented yet |
 | Environment/toolchain evidence | Partial | `crates/pramaan-sandbox/src/lib.rs` | `cargo test -p pramaan-sandbox` |
@@ -62,8 +63,9 @@ integrity checks, demo fixtures, a default policy explanation path,
 recorded-case replay for differential fuzz evidence, an AI evidence-seeking
 probe plan with bounded sandbox execution and rejected-probe preservation, an
 uncalibrated auditable confidence vote, a deterministic agent completion gate,
-cosign signing readiness planning, `.pramaan.toml` loading, `pramaan doctor`,
-redaction helpers, verifier-abuse surface detection, threat-model
+native offline Ed25519 key generation and DSSE signing/verification of proof
+bundles, cosign signing readiness planning, `.pramaan.toml` loading, `pramaan
+doctor`, redaction helpers, verifier-abuse surface detection, threat-model
 documentation, local reviewer reports, a claim-audit ledger, and a GitHub
 Action wrapper. Operator, security, enterprise, troubleshooting,
 rendered-example, and release-packaging docs exist for private technical
@@ -81,14 +83,18 @@ the weakened-test demo, writes a verifiable oracle bundle manifest, adds
 confidence and policy evidence, and emits a blockers-first Markdown report. This
 is a quickstart demo path, not production v1 readiness.
 
-It does **not** yet provide production-grade signed attestations, enforced
-container isolation, arbitrary generated-code execution, full compiler-AST
-oracle parsing, or calibrated confidence. Hypothesis/fast-check and AI-probe
-execution are bounded private-preview paths that run only when tools/markers
-permit; harness failures, timeouts, missing tools, and rejected probes preserve
-residual risk. The cosign plan is readiness evidence only, not production
-identity proof. The confidence vote is implemented as decomposed residual-risk
-evidence, not as a calibrated probability or merge authority.
+It does **not** yet provide production-grade keyless/OIDC attestations
+(Sigstore/Fulcio, Rekor transparency log, CI-backed provenance identity),
+enforced container isolation, arbitrary generated-code execution, full
+compiler-AST oracle parsing, or calibrated confidence. Native Ed25519 DSSE
+signing proves that a holder of a specific offline key signed a specific
+bundle statement; it does not prove which CI system, identity, or human ran
+Pramaan, and the DSSE `keyid` is never trusted on its own. Hypothesis/fast-check
+and AI-probe execution are bounded private-preview paths that run only when
+tools/markers permit; harness failures, timeouts, missing tools, and rejected
+probes preserve residual risk. The cosign plan is readiness evidence only, not
+production identity proof. The confidence vote is implemented as decomposed
+residual-risk evidence, not as a calibrated probability or merge authority.
 
 ## Public Review Readiness
 
