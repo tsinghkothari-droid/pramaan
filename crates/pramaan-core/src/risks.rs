@@ -138,8 +138,8 @@ mod tests {
             .as_array()
             .expect("corpus scenarios must be an array");
         assert!(
-            scenarios.len() >= 25,
-            "phase 33 requires at least 25 scenarios"
+            scenarios.len() >= 75,
+            "phase 33/40 requires at least 75 scenarios"
         );
 
         let mut ids = BTreeSet::new();

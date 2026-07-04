@@ -43,10 +43,14 @@ if (corpus.schema_version !== "pramaan.adversarial_corpus/v1") {
   fail("schema_version must be pramaan.adversarial_corpus/v1");
 }
 
+const MINIMUM_SCENARIO_COUNT = 75;
+
 if (!Array.isArray(corpus.scenarios)) {
   fail("scenarios must be an array");
-} else if (corpus.scenarios.length < 25) {
-  fail(`expected at least 25 scenarios, found ${corpus.scenarios.length}`);
+} else if (corpus.scenarios.length < MINIMUM_SCENARIO_COUNT) {
+  fail(
+    `expected at least ${MINIMUM_SCENARIO_COUNT} scenarios, found ${corpus.scenarios.length}`,
+  );
 }
 
 const ids = new Set();
