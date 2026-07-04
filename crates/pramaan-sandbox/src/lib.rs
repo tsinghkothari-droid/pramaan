@@ -12,13 +12,27 @@ pub const SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION: &str = "pramaan.sandbox_policy
 /// Python/Node/Rust interpreter needs to start and locate itself. Callers
 /// may extend this with a small number of interpreter-specific extras
 /// (e.g. `PYTHONPATH`, `NODE_PATH`) — never with secrets or credentials.
-const BASE_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TMPDIR", "TEMP", "TMP"];
+/// Locale vars are the enumerated POSIX `LC_` set, not a `LC_` prefix match —
+/// a prefix match would let an attacker smuggle arbitrary values through
+/// names like `LC_PAYLOAD`.
+const BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "LANG",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+];
 
 fn is_allowlisted(key: &str, extra_allowlist: &[&str]) -> bool {
-    if BASE_ENV_ALLOWLIST.contains(&key) || key.starts_with("LC_") {
-        return true;
-    }
-    extra_allowlist.contains(&key)
+    BASE_ENV_ALLOWLIST.contains(&key) || extra_allowlist.contains(&key)
 }
 
 /// Describes the hardened process-level sandbox boundary applied to a child
@@ -90,7 +104,7 @@ impl SandboxPolicy {
     /// Creates a per-run scratch root under `parent_dir` and a policy bound
     /// to it. `extra_allowlist` names additional env vars the interpreter
     /// needs (e.g. `PYTHONPATH`, `NODE_PATH`) beyond the base allowlist
-    /// (PATH, HOME, LANG, LC_*, TMPDIR/TEMP/TMP).
+    /// (PATH, HOME, LANG, the enumerated POSIX LC_ set, TMPDIR/TEMP/TMP).
     pub fn create(parent_dir: &Path, run_label: &str, extra_allowlist: &[&str]) -> std::io::Result<Self> {
         let sandbox_root = parent_dir.join(unique_dir_name(&format!("sandbox-{run_label}")));
         fs::create_dir_all(&sandbox_root)?;
@@ -208,7 +222,14 @@ impl AppliedSandbox {
                 cleanup_error.clone().unwrap_or_else(|| "unknown error".to_string())
             ));
         }
-        let enforced = cleanup_status != SandboxCleanupStatus::Failed;
+        if cleanup_status == SandboxCleanupStatus::NotAttempted {
+            limitations.push(
+                "Sandbox scratch directory cleanup was not attempted; the boundary cannot be claimed as fully enforced.".to_string(),
+            );
+        }
+        // Fail closed: only a confirmed successful cleanup counts as a fully
+        // enforced boundary. NotAttempted must not silently pass as enforced.
+        let enforced = cleanup_status == SandboxCleanupStatus::Success;
         SandboxPolicyEvidence {
             schema_version: SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION.to_string(),
             env_scrubbed: true,
@@ -987,6 +1008,9 @@ mod tests {
     fn secret_env_var_is_provably_absent_from_sandboxed_child_and_count_is_correct() {
         std::env::set_var("PRAMAAN_FAKE_TOKEN", "super-secret-value-should-not-leak");
         std::env::set_var("PRAMAAN_ANOTHER_SECRET", "also-should-not-leak");
+        // Adversarial: the locale allowlist is the enumerated POSIX LC_ set,
+        // not a prefix match — an attacker-named LC_ var must NOT pass.
+        std::env::set_var("LC_PAYLOAD_SMUGGLE", "lc-prefix-should-not-leak");
 
         let parent_var_count = std::env::vars().count();
         let sandbox_parent =
@@ -1014,6 +1038,10 @@ mod tests {
             !child_env.contains("super-secret-value-should-not-leak"),
             "secret value leaked into sandboxed child:\n{child_env}"
         );
+        assert!(
+            !child_env.contains("LC_PAYLOAD_SMUGGLE") && !child_env.contains("lc-prefix-should-not-leak"),
+            "non-POSIX LC_-prefixed var leaked into sandboxed child (prefix-match hole):\n{child_env}"
+        );
 
         // Every var that was NOT allowlisted must count toward vars_removed_count.
         let expected_removed = parent_var_count - applied.allowlisted_vars.len();
@@ -1022,12 +1050,13 @@ mod tests {
             "vars_removed_count must equal parent_vars - allowlisted_vars"
         );
         assert!(
-            applied.vars_removed_count >= 2,
-            "expected at least the two injected secrets to be counted as removed, got {}",
+            applied.vars_removed_count >= 3,
+            "expected at least the three injected vars (two secrets + fake LC_ var) to be counted as removed, got {}",
             applied.vars_removed_count
         );
         assert!(!applied.allowlisted_vars.contains(&"PRAMAAN_FAKE_TOKEN".to_string()));
         assert!(!applied.allowlisted_vars.contains(&"PRAMAAN_ANOTHER_SECRET".to_string()));
+        assert!(!applied.allowlisted_vars.contains(&"LC_PAYLOAD_SMUGGLE".to_string()));
 
         let (cleanup_status, cleanup_error) = policy.cleanup();
         let evidence = applied.into_evidence(&sandbox_parent, cleanup_status, cleanup_error);
@@ -1037,6 +1066,7 @@ mod tests {
 
         std::env::remove_var("PRAMAAN_FAKE_TOKEN");
         std::env::remove_var("PRAMAAN_ANOTHER_SECRET");
+        std::env::remove_var("LC_PAYLOAD_SMUGGLE");
     }
 
     /// Adversarial: this is a process-level sandbox (env + cwd), not an OS
@@ -1175,6 +1205,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&sandbox_root);
+    }
+
+    /// Fail-closed: only a confirmed successful cleanup counts as an
+    /// enforced boundary. A NotAttempted cleanup must not silently pass as
+    /// enforced, and must carry a visible limitation saying so.
+    #[test]
+    fn not_attempted_cleanup_is_not_claimed_as_enforced() {
+        let applied = AppliedSandbox {
+            child_cwd: PathBuf::from("unused"),
+            vars_removed_count: 5,
+            allowlisted_vars: vec!["PATH".to_string()],
+        };
+        let evidence = applied.into_evidence(
+            Path::new("unused-root"),
+            SandboxCleanupStatus::NotAttempted,
+            None,
+        );
+        assert!(!evidence.enforced, "NotAttempted cleanup must not count as enforced");
+        assert_eq!(evidence.cleanup_status, SandboxCleanupStatus::NotAttempted);
+        assert!(
+            evidence
+                .limitations
+                .iter()
+                .any(|item| item.contains("not attempted")),
+            "NotAttempted cleanup must be visible in limitations: {:?}",
+            evidence.limitations
+        );
     }
 
     fn env_dump_program() -> &'static str {

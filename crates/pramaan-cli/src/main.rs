@@ -812,6 +812,10 @@ fn execute_probe_candidate(
         }
     };
 
+    // Statically rejected probes never spawn a child process, so no sandbox
+    // boundary was ever applied. `enforced` must be false here — claiming an
+    // enforced boundary that was never applied would inflate the receipt's
+    // enforcement counts and mislead reviewers (fail closed, never fake).
     let reject_static = |record: &mut ProbeExecutionRecord, policy: SandboxPolicy| {
         let (cleanup_status, cleanup_error) = policy.cleanup();
         record.sandbox_policy = Some(SandboxPolicyEvidence {
@@ -822,9 +826,9 @@ fn execute_probe_candidate(
             sandbox_root: portable_path(&probe_dir),
             cleanup_status,
             cleanup_error,
-            enforced: true,
+            enforced: false,
             limitations: vec![
-                "Probe was rejected before any command was spawned; no child process environment was scrubbed.".to_string(),
+                "Probe was rejected before any command was spawned; no sandbox boundary was applied and no child process environment was scrubbed.".to_string(),
             ],
         });
     };
@@ -948,7 +952,7 @@ struct ProbeCommandOutput {
 }
 
 /// Runs a probe command under the hardened sandbox boundary: scrubbed
-/// environment (only PATH/HOME/LANG/LC_*/TMPDIR-family survive, plus the
+/// environment (only PATH/HOME/LANG/the enumerated POSIX LC_ set/TMPDIR-family survive, plus the
 /// `PRAMAAN_PROBE_NETWORK` marker injected after scrubbing) and a cwd pinned
 /// inside the policy's isolated scratch root. Always returns the applied
 /// sandbox evidence alongside the command result, even on spawn failure, so
@@ -1285,9 +1289,12 @@ fn probe_candidate_code(
     )
 }
 
-/// Aggregate sandbox-policy evidence across every probe execution, so a
-/// reviewer sees the boundary applied to spawned probe processes from the
-/// receipt alone, without opening `ai-probe-execution.json`.
+/// Aggregate sandbox-policy evidence across probe executions that actually
+/// spawned a child process, so a reviewer sees the boundary applied to
+/// spawned probe processes from the receipt alone, without opening
+/// `ai-probe-execution.json`. Statically rejected probes never spawn and
+/// never had a boundary applied, so they are excluded — counting them would
+/// make "N/N enforced" either inflated (if faked) or misleadingly low.
 struct SandboxPolicySummary {
     total: usize,
     env_scrubbed_count: usize,
@@ -1299,10 +1306,10 @@ struct SandboxPolicySummary {
 impl SandboxPolicySummary {
     fn as_details_fragment(&self) -> String {
         if self.total == 0 {
-            return "sandbox_policy: no probes were executed in this run.".to_string();
+            return "sandbox_policy: no probe commands were spawned in this run.".to_string();
         }
         format!(
-            "sandbox_policy: {}/{} runs env_scrubbed, {} total vars removed, {}/{} enforced, {} cleanup failures.",
+            "sandbox_policy: {}/{} spawned runs env_scrubbed, {} total vars removed, {}/{} enforced, {} cleanup failures.",
             self.env_scrubbed_count,
             self.total,
             self.total_vars_removed,
@@ -1322,6 +1329,9 @@ fn aggregate_sandbox_policy_summary(executions: &[ProbeExecutionRecord]) -> Sand
         enforced_count: 0,
     };
     for execution in executions {
+        if execution.sandbox_status == ProbeSandboxStatus::RejectedStatic {
+            continue;
+        }
         let Some(policy) = &execution.sandbox_policy else {
             continue;
         };
@@ -3661,4 +3671,92 @@ fn bundle_path(bundle_root: &Path, path: &Path) -> String {
             }
         })
         .unwrap_or_else(|_| portable_path(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skeleton_probe() -> ProbeCandidate {
+        ProbeCandidate {
+            probe_id: "probe-001-r-014".to_string(),
+            risk_ids: vec!["R-014".to_string()],
+            kind: ProbeKind::RegressionAssertion,
+            language: ProbeLanguage::Python,
+            target_files: vec!["tests/test_checkout.py".to_string()],
+            prompt_hash: format!("sha256:{}", "1".repeat(64)),
+            candidate_code: "# Generate an isolated test for the changed behavior.".to_string(),
+            sandbox_status: ProbeSandboxStatus::RequiresExecution,
+            execution_result: "not_executed".to_string(),
+            kept_or_rejected: ProbeDecision::PendingExecution,
+            rejection_reason: None,
+        }
+    }
+
+    /// Adversarial (reviewer finding): a probe rejected before any command is
+    /// spawned had NO sandbox boundary applied — its evidence must say
+    /// `enforced: false` and `env_scrubbed: false`, never a fabricated
+    /// enforced boundary that inflates the receipt's enforcement counts.
+    #[test]
+    fn statically_rejected_probe_evidence_never_claims_an_enforced_boundary() {
+        let sandbox_root = std::env::temp_dir().join(format!(
+            "pramaan-reject-static-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox_root).expect("create test sandbox root");
+
+        let record = execute_probe_candidate(&skeleton_probe(), &sandbox_root, 1000)
+            .expect("statically rejected probe still returns a record");
+
+        assert_eq!(record.sandbox_status, ProbeSandboxStatus::RejectedStatic);
+        assert_eq!(record.decision, ProbeDecision::Rejected);
+        let policy = record
+            .sandbox_policy
+            .as_ref()
+            .expect("rejected probe must still carry honest sandbox evidence");
+        assert!(
+            !policy.enforced,
+            "no command was spawned, so no boundary was applied; enforced must be false"
+        );
+        assert!(!policy.env_scrubbed);
+        assert_eq!(policy.vars_removed_count, 0);
+        assert!(
+            policy
+                .limitations
+                .iter()
+                .any(|item| item.contains("no sandbox boundary was applied")),
+            "rejected-before-spawn must be visibly explained: {:?}",
+            policy.limitations
+        );
+
+        let _ = fs::remove_dir_all(&sandbox_root);
+    }
+
+    /// The receipt's aggregate sandbox counts must describe spawned probe
+    /// runs only — statically rejected probes (no boundary applied) must not
+    /// count toward "N/N enforced".
+    #[test]
+    fn aggregate_sandbox_summary_counts_only_spawned_runs() {
+        let sandbox_root = std::env::temp_dir().join(format!(
+            "pramaan-aggregate-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox_root).expect("create test sandbox root");
+        let rejected = execute_probe_candidate(&skeleton_probe(), &sandbox_root, 1000)
+            .expect("statically rejected probe record");
+        assert_eq!(rejected.sandbox_status, ProbeSandboxStatus::RejectedStatic);
+        assert!(rejected.sandbox_policy.is_some());
+
+        let summary = aggregate_sandbox_policy_summary(&[rejected]);
+        assert_eq!(
+            summary.total, 0,
+            "a statically rejected probe spawned nothing and must not count as a sandbox run"
+        );
+        assert_eq!(summary.enforced_count, 0);
+        assert!(summary
+            .as_details_fragment()
+            .contains("no probe commands were spawned"));
+
+        let _ = fs::remove_dir_all(&sandbox_root);
+    }
 }
