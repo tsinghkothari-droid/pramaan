@@ -229,6 +229,64 @@ fn exported_rego_structurally_matches_rust_decisions_for_all_five_fixtures() {
     }
 }
 
+/// Evaluates the exported Rego with a real Rego v1 interpreter (regorus) and
+/// returns the `decision` value for a manifest used as input. Unlike the
+/// structural checks above, this catches parse errors, deleted rules, and
+/// semantic drift — a `package pramaan.default` reserved-keyword parse error
+/// once shipped past the structural tests, which is why this exists.
+fn rego_interpreter_decision(rego: &str, manifest: &BundleManifest) -> String {
+    let mut engine = regorus::Engine::new();
+    engine
+        .add_policy("pramaan-default.rego".to_string(), rego.to_string())
+        .expect("exported rego must parse in a real Rego v1 interpreter");
+    let input = serde_json::to_string(manifest).expect("serialize manifest for rego input");
+    engine.set_input(regorus::Value::from_json_str(&input).expect("manifest json to rego value"));
+    let value = engine
+        .eval_rule("data.pramaan.default_policy.decision".to_string())
+        .expect("evaluate exported rego decision");
+    value
+        .as_string()
+        .expect("rego decision must be a string")
+        .to_string()
+}
+
+#[test]
+fn exported_rego_evaluates_in_a_real_interpreter_matching_rust() {
+    let rego = export_rego();
+    let profile = default_policy_profile();
+
+    let skipped_required = vec![
+        fixture_receipt("claim_scope", StageStatus::Passed, vec!["R-003"], vec![], vec![]),
+        fixture_receipt("sandbox_setup", StageStatus::Skipped, vec![], vec![], vec![]),
+    ];
+    let missing_required = vec![fixture_receipt(
+        "claim_scope",
+        StageStatus::Passed,
+        vec!["R-003"],
+        vec![],
+        vec![],
+    )];
+    let cases: Vec<(&str, Vec<Receipt>)> = vec![
+        ("interp-pass", pass_fixture_receipts()),
+        ("interp-warn", warn_fixture_receipts()),
+        ("interp-fail", fail_fixture_receipts()),
+        ("interp-waiver", waiver_fixture_receipts()),
+        ("interp-security", security_fixture_receipts()),
+        ("interp-skipped-required", skipped_required),
+        ("interp-missing-required", missing_required),
+    ];
+
+    for (name, receipts) in cases {
+        let (_bundle, manifest) = write_fixture_bundle(name, &receipts);
+        let rust = evaluate_policy(&profile, &stage_evidence(&manifest));
+        let interpreted = rego_interpreter_decision(&rego, &manifest);
+        assert_eq!(
+            rust.decision.decision, interpreted,
+            "real Rego interpreter and Rust default policy diverge on fixture `{name}`"
+        );
+    }
+}
+
 #[test]
 fn exported_rego_stays_fail_closed_for_skipped_and_missing_stages() {
     let rego = export_rego();

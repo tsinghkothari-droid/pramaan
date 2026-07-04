@@ -2254,7 +2254,11 @@ fn sarif_level_for_status(status: &str) -> &'static str {
 // Structural export of the built-in default (private-preview) Rust policy.
 // Kept in exact-gate parity with `pramaan_core::evaluate_policy` by the
 // tests in `tests/policy_parity.rs`; update both together.
-const DEFAULT_POLICY_REGO: &str = r#"package pramaan.default
+// `default` is a reserved Rego keyword, so the package is `default_policy`;
+// `import rego.v1` keeps the file loadable on OPA 0.59+ as well as 1.x.
+const DEFAULT_POLICY_REGO: &str = r#"package pramaan.default_policy
+
+import rego.v1
 
 # Decision vocabulary matches the Rust policy outcome exactly:
 # passed | warning | failed. Evaluation is fail-closed: missing, skipped,
