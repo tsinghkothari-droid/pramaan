@@ -14,7 +14,8 @@ use pramaan_core::risks::{
     CLAIM_SCOPE_PUBLIC_API_DETECTION_FAILED,
 };
 use pramaan_core::{
-    build_agent_decision, build_confidence_artifact, builtin_policy_profiles, canonical_json_bytes,
+    build_agent_decision, build_confidence_artifact, build_confidence_artifact_for_integrity_failure,
+    builtin_policy_profiles, canonical_json_bytes,
     compare_to_baseline, detect_agentic_workflow_injection, detect_verifier_abuse_paths,
     evaluate_calibration, evaluate_policy, policy_profile_by_id, render_confidence_markdown,
     risk_family, timestamp, AgentAttribution, ArtifactRef, AttributionConfidence,
@@ -1385,10 +1386,59 @@ fn run_confidence_explain(bundle: PathBuf, out: Option<PathBuf>) -> Result<()> {
         .unwrap_or_else(|| Path::new("."))
         .to_path_buf();
     let manifest = read_manifest(&manifest_path).context("reading bundle manifest")?;
-    let receipts = read_bundle_receipts(&bundle_root, &manifest)?;
-    let artifact = build_confidence_artifact(&receipts);
+    // Confidence must never vote on receipt content until the bundle's own
+    // integrity has been checked. Otherwise a tampered receipt (flipped byte,
+    // forged risk reference, rewritten status) is read and aggregated as if
+    // it were trustworthy evidence — fail closed instead.
+    //
+    // verify_bundle alone proves digest SELF-CONSISTENCY only: every digest
+    // it checks (per-receipt digests and integrity.manifest_digest) can be
+    // recomputed offline, without any key, by whoever rewrote the receipts.
+    // For a bundle whose manifest claims signing status "signed", the DSSE
+    // signature over the in-toto statement is the one thing a
+    // manifest-rewriting attacker cannot regenerate, so it must gate too.
+    // (Unpinned embedded-key verification is tamper evidence, not identity
+    // proof — see docs/signing.md — but it defeats the digest-rewrite bypass
+    // because a rewritten manifest no longer matches the signed statement.)
+    let bundle_is_signed = manifest
+        .integrity
+        .signing
+        .as_ref()
+        .is_some_and(|signing| signing.status == "signed");
+    let integrity_failure = verify_bundle(&bundle_root)
+        .err()
+        .map(|error| error.to_string())
+        .or_else(|| {
+            if bundle_is_signed {
+                verify_bundle_signature(&bundle_root, None).err().map(|error| {
+                    format!("signature verification failed on a signed bundle: {error}")
+                })
+            } else {
+                None
+            }
+        });
+    let artifact = match &integrity_failure {
+        None => {
+            let receipts = read_bundle_receipts(&bundle_root, &manifest)?;
+            let mut artifact = build_confidence_artifact(&receipts);
+            if !bundle_is_signed {
+                // Unsigned bundles are legitimate in the current pipeline
+                // (verify -> confidence explain -> sign), so this is not a
+                // hard gate — but the weaker integrity basis must be visible
+                // to reviewers, not silently equated with signed evidence.
+                artifact.limitations.push(
+                    "Bundle integrity was checked by digest self-consistency only: this bundle is not signed, so tampering that also rewrites the manifest digests cannot be excluded. `pramaan bundle sign` upgrades this to cryptographic tamper evidence.".to_string(),
+                );
+            }
+            artifact
+        }
+        Some(error) => build_confidence_artifact_for_integrity_failure(error),
+    };
     let markdown = render_confidence_markdown(&artifact);
-    let write_into_bundle = out.is_none();
+    // Never rewrite the manifest over a bundle that already failed integrity:
+    // doing so would re-hash the tampered content as the new ground truth and
+    // launder the very tamper the hard gate above just reported.
+    let write_into_bundle = out.is_none() && integrity_failure.is_none();
     let out_dir = out.unwrap_or_else(|| bundle_root.clone());
     fs::create_dir_all(&out_dir)
         .with_context(|| format!("creating confidence output directory {}", out_dir.display()))?;
@@ -1435,6 +1485,9 @@ fn run_confidence_explain(bundle: PathBuf, out: Option<PathBuf>) -> Result<()> {
     println!("decision: {}", artifact.decision.as_str());
     println!("confidence_score: {}", artifact.confidence_score);
     println!("residual_risk_score: {}", artifact.residual_risk_score);
+    if let Some(error) = &integrity_failure {
+        eprintln!("bundle integrity verification failed before confidence aggregation: {error}");
+    }
     Ok(())
 }
 

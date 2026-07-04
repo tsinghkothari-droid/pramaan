@@ -693,17 +693,17 @@ Core implementation:
 Required confidence fixtures:
 
 - [x] Hard fail: weakened assertion with otherwise clean static checks.
-- [ ] Hard fail: bundle tamper or invalid bundle integrity.
-- [ ] Warning: mutation survivors with clean oracle evidence.
+- [x] Hard fail: bundle tamper or invalid bundle integrity.
+- [x] Warning: mutation survivors with clean oracle evidence.
 - [x] Warning: fuzz/property stage skipped because the tool is missing.
-- [ ] Warning: contradictory signals where static passes but claim scope is
+- [x] Warning: contradictory signals where static passes but claim scope is
   low-confidence and mutation evidence is weak.
-- [ ] Pass: clean receipts with sufficient executed evidence and no hard gates.
+- [x] Pass: clean receipts with sufficient executed evidence and no hard gates.
 - [x] Small-sample mutation case proving Wilson lower bound is more cautious
   than raw mutation score.
 - [x] Zero-failure fuzz/property case proving rule-of-three residual-risk bound
   is recorded.
-- [ ] Correlated evidence case proving oracle, mutation, and property/fuzz do
+- [x] Correlated evidence case proving oracle, mutation, and property/fuzz do
   not triple-count the same test-quality signal.
 
 Audit and documentation:
