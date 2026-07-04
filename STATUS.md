@@ -34,7 +34,7 @@ Status labels:
 | Hallucination classification | Partial | `crates/pramaan-cli/src/static_checks.rs`, `docs/risk-taxonomy.md` | Static-check fixture tests |
 | Oracle integrity parser-backed subset extractors | Partial | `crates/pramaan-cli/src/oracle.rs`, `crates/pramaan-core/src/lib.rs`, `docs/oracle-integrity.md` | `pramaan oracle --base-repo <base> --head-repo <head>` |
 | Oracle parser metadata and full-AST residual reporting | Partial | `crates/pramaan-core/src/lib.rs`, `docs/oracle-parser-decision.md`, `scripts/check-oracle-parser-metadata.mjs` | `node scripts/check-oracle-parser-metadata.mjs <oracle-diff.json>` |
-| Full compiler AST-backed oracle extractors | Planned | `docs/claim-audit.md`, Phase 23 residual risk | Not implemented yet |
+| Full compiler AST-backed oracle extractors | Partial — Python slice only | `crates/pramaan-core/src/lib.rs`, `crates/pramaan-core/resources/oracle_ast_extractor.py`, `docs/oracle-parser-decision.md` | `cargo test -p pramaan-core oracle_full_ast_python` (Python `ast`-module subprocess, fails closed to subset when `python3` is unavailable/fails/times out/emits bad JSON); TypeScript and Rust remain parser-backed subset, not full-AST |
 | Demo weakened-test / fixture / hallucination scenarios | Implemented | `examples/`, `docs/demo.md` | Demo commands in docs |
 | Diff-scoped mutation wrappers | Partial | `crates/pramaan-cli/src/mutation.rs` | Mutation tests and skipped receipts |
 | Production-grade mutmut/StrykerJS/cargo-mutants integration | Partial | `crates/pramaan-cli/src/mutation.rs`, `docs/plugins.md` | Runs when tools are installed; missing tools emit skipped receipts |
@@ -59,7 +59,9 @@ Status labels:
 Pramaan currently provides a receipt-first Rust CLI foundation with working
 bundle hash verification, sandbox/environment evidence, static-check adapters
 that record the real underlying tool versions, parser-backed subset oracle
-integrity checks, demo fixtures, a default policy explanation path,
+integrity checks with a first full-AST slice for Python (stdlib `ast` module
+via subprocess, failing closed to the subset parser when `python3` is
+unavailable or the subprocess fails), demo fixtures, a default policy explanation path,
 recorded-case replay for differential fuzz evidence, an AI evidence-seeking
 probe plan with bounded sandbox execution and rejected-probe preservation, an
 uncalibrated auditable confidence vote, a deterministic agent completion gate,
@@ -86,7 +88,9 @@ is a quickstart demo path, not production v1 readiness.
 It does **not** yet provide production-grade keyless/OIDC attestations
 (Sigstore/Fulcio, Rekor transparency log, CI-backed provenance identity),
 enforced container isolation, arbitrary generated-code execution, full
-compiler-AST oracle parsing, or calibrated confidence. Native Ed25519 DSSE
+compiler-AST oracle parsing for TypeScript or Rust (Python has a first
+full-AST slice; TypeScript and Rust remain parser-backed subset only), or
+calibrated confidence. Native Ed25519 DSSE
 signing proves that a holder of a specific offline key signed a specific
 bundle statement; it does not prove which CI system, identity, or human ran
 Pramaan, and the DSSE `keyid` is never trusted on its own. Hypothesis/fast-check
