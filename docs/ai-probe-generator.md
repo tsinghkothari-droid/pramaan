@@ -44,7 +44,7 @@ Every spawned probe command runs under a `pramaan-sandbox::SandboxPolicy`
 
 - **Scrubbed environment.** The child's environment is cleared
   (`Command::env_clear`) and only an allowlist survives: `PATH`, `HOME`,
-  `LANG`, `LC_*`, and `TMPDIR`/`TEMP`/`TMP`. Every other parent variable
+  `LANG`, the enumerated POSIX `LC_` set (`LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` — not a `LC_` prefix match), and `TMPDIR`/`TEMP`/`TMP`. Every other parent variable
   (tokens, `GITHUB_*`, `AWS_*`, etc.) does not reach the child.
 - **Isolated working directory.** Each probe gets its own scratch directory
   under `probes/executed/sandbox/<probe-id>/`; the child's cwd is pinned
@@ -60,8 +60,8 @@ an absolute path outside the sandbox root is not blocked at the OS level;
 filesystem containment that does not exist. OS-level sandboxing is tracked
 separately as Phase 21.
 
-Every `ProbeExecutionRecord` that spawns a command (`sandbox_status !=
-rejected_static`) carries a `sandbox_policy` object:
+Every `ProbeExecutionRecord` carries a `sandbox_policy` object. For spawned
+commands (`sandbox_status != rejected_static`) it proves the applied boundary:
 
 ```json
 {
@@ -76,15 +76,25 @@ rejected_static`) carries a `sandbox_policy` object:
 }
 ```
 
+For statically rejected probes no command is ever spawned and no boundary is
+applied, so their evidence honestly records `enforced: false` and
+`env_scrubbed: false` with a limitation saying nothing was spawned — never a
+fabricated enforced boundary, which would inflate the receipt's enforcement
+counts. The receipt's aggregate `sandbox_*` metadata counts spawned runs only.
+
 Fail-closed: if the scratch directory cannot be created at all, the command is
 never spawned and the evidence honestly records `env_scrubbed: false`,
 `enforced: false`, with the reason in `limitations` — never a fabricated
 `env_scrubbed: true`. If cleanup fails, `cleanup_status: "failed"` carries a
-non-empty `cleanup_error` and `enforced` flips to `false`.
+non-empty `cleanup_error` and `enforced` flips to `false`. `enforced: true`
+is only ever recorded when the environment was scrubbed AND cleanup
+succeeded.
 
 `scripts/check-ai-probe-execution.mjs` accepts an optional second argument
-(`ai-probe-execution.json`) and validates this shape for every spawned probe
-run. `cargo test -p pramaan-sandbox` and `cargo test -p pramaan-cli fuzz`
+(`ai-probe-execution.json`) and validates this shape for every execution
+record — spawned runs must be consistent (`enforced: true` requires
+`env_scrubbed: true` and `cleanup_status: "success"`), and statically
+rejected records must record `enforced: false`. `cargo test -p pramaan-sandbox` and `cargo test -p pramaan-cli fuzz`
 include adversarial tests proving a fake secret env var never reaches the
 child, a fail-closed setup failure never claims a scrubbed environment, and a
 forced cleanup failure is surfaced rather than swallowed.

@@ -63,7 +63,7 @@ child runs under a `pramaan_sandbox::SandboxPolicy`, the same primitive used by
 the AI probe executor (see `docs/ai-probe-generator.md`):
 
 - **Scrubbed environment.** `Command::env_clear()` runs first; only `PATH`,
-  `HOME`, `LANG`, `LC_*`, and `TMPDIR`/`TEMP`/`TMP` survive. Every other parent
+  `HOME`, `LANG`, the enumerated POSIX `LC_` set (`LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` — not a `LC_` prefix match), and `TMPDIR`/`TEMP`/`TMP` survive. Every other parent
   variable (tokens, `GITHUB_*`, `AWS_*`, etc.) does not reach the child. The
   fast-check harness additionally receives a synthesized `NODE_PATH` pointing
   at the repo's `node_modules`, since its cwd moves into the sandbox scratch
@@ -104,7 +104,8 @@ false`, `enforced: false`, with the reason in `limitations`. If cleanup fails,
 flips to `false` — never silently swallowed.
 
 `scripts/check-fuzz-harness-evidence.mjs` validates this shape whenever a
-harness actually ran. `cargo test -p pramaan-sandbox` and
+harness actually ran, including cross-field consistency: `enforced: true` is
+rejected unless `env_scrubbed` is true AND `cleanup_status` is `success`. `cargo test -p pramaan-sandbox` and
 `cargo test -p pramaan-cli fuzz` include adversarial tests proving a fake
 secret env var never reaches the child, a fail-closed setup failure never
 claims a scrubbed environment, and a forced cleanup failure is surfaced

@@ -10,7 +10,7 @@ generated-harness/probe child process under a shared `pramaan_sandbox::SandboxPo
 (`crates/pramaan-sandbox/src/lib.rs`):
 
 - Scrubbed environment: `Command::env_clear()` plus an allowlist of
-  `PATH`/`HOME`/`LANG`/`LC_*`/`TMPDIR`-family vars (and a synthesized
+  `PATH`/`HOME`/`LANG`/enumerated-POSIX-`LC_`-set/`TMPDIR`-family vars (and a synthesized
   `NODE_PATH` for the fast-check harness only).
 - Isolated scratch-directory cwd per run, under the stage's own output
   directory.

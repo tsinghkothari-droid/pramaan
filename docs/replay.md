@@ -26,7 +26,7 @@ hardened by a shared `pramaan-sandbox::SandboxPolicy` (also used by the AI
 probe executor; see `docs/ai-probe-generator.md`):
 
 - **Scrubbed environment.** `Command::env_clear` plus an allowlist of `PATH`,
-  `HOME`, `LANG`, `LC_*`, and `TMPDIR`/`TEMP`/`TMP`. The fast-check harness
+  `HOME`, `LANG`, the enumerated POSIX `LC_` set (`LC_ALL`, `LC_CTYPE`, `LC_COLLATE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME` — not a `LC_` prefix match), and `TMPDIR`/`TEMP`/`TMP`. The fast-check harness
   additionally gets a synthesized `NODE_PATH` pointing at the repo's
   `node_modules` (injected after scrubbing, since its child cwd is no longer
   the repo) so `require("fast-check")` still resolves without handing the
