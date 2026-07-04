@@ -2251,30 +2251,76 @@ fn sarif_level_for_status(status: &str) -> &'static str {
     }
 }
 
+// Structural export of the built-in default (private-preview) Rust policy.
+// Kept in exact-gate parity with `pramaan_core::evaluate_policy` by the
+// tests in `tests/policy_parity.rs`; update both together.
 const DEFAULT_POLICY_REGO: &str = r#"package pramaan.default
 
-default decision := "pass"
+# Decision vocabulary matches the Rust policy outcome exactly:
+# passed | warning | failed. Evaluation is fail-closed: missing, skipped,
+# not-applicable, or budget-exhausted required evidence never passes.
 
 hard_statuses := {"failed", "error", "timed_out"}
 
-decision := "fail" if {
+required_stages := {"claim_scope", "sandbox_setup"}
+
+warning_statuses := {"skipped", "not_applicable"}
+
+stage_ids contains id if {
+  some stage in input.stages
+  id := stage.id
+}
+
+hard_failure if {
   some stage in input.stages
   hard_statuses[stage.status]
 }
 
-decision := "fail" if {
-  some required in {"claim_scope", "sandbox_setup"}
+hard_failure if {
+  some required in required_stages
   not stage_ids[required]
 }
 
-decision := "warning" if {
-  decision != "fail"
-  count(input.risk_summary.residual) > 0
+hard_failure if {
+  some stage in input.stages
+  required_stages[stage.id]
+  warning_statuses[stage.status]
 }
 
-stage_ids[id] if {
+hard_failure if {
   some stage in input.stages
-  id := stage.id
+  stage.stage_budget.exhausted
+}
+
+warning if {
+  some stage in input.stages
+  count(stage.residual_risks) > 0
+}
+
+warning if {
+  some stage in input.stages
+  count(stage.not_applicable_risks) > 0
+}
+
+warning if {
+  some stage in input.stages
+  not required_stages[stage.id]
+  warning_statuses[stage.status]
+}
+
+warning if {
+  some stage in input.stages
+  not stage.stage_budget.exhausted
+  stage.stage_budget.partial_evidence
+}
+
+default decision := "passed"
+
+decision := "failed" if hard_failure
+
+decision := "warning" if {
+  not hard_failure
+  warning
 }
 "#;
 
