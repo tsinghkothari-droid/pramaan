@@ -2,8 +2,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
-use pramaan_bundle::{build_manifest, write_manifest, BundleBuildOptions};
-use pramaan_core::{Receipt, ReceiptSummary, RiskRefs, StageStatus};
+use pramaan_bundle::{build_manifest, write_manifest, BundleBuildOptions, Digest};
+use pramaan_core::{canonical_json_bytes, Receipt, ReceiptSummary, RiskRefs, StageStatus};
 use serde_json::json;
 
 #[test]
@@ -1098,6 +1098,224 @@ fn confidence_explain_hard_fails_on_tampered_bundle() {
     );
 
     fs::write(&receipt_path, &original).expect("restore receipt for cleanup");
+}
+
+/// Rewrites `receipt_rel` inside the manifest exactly the way an offline,
+/// keyless attacker would after tampering that receipt: recompute the
+/// receipt's digest and size, then recompute `integrity.manifest_digest`
+/// (placeholder value, canonical JSON, sha256 — mirroring the private
+/// `manifest_digest` in pramaan-bundle), leaving the signing block intact.
+/// After this, `pramaan bundle verify`'s digest self-consistency checks pass.
+fn rewrite_manifest_digests_like_an_attacker(bundle: &std::path::Path, receipt_rel: &str) {
+    let manifest_path = bundle.join("bundle.manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
+            .expect("manifest json");
+    let receipt_bytes = fs::read(bundle.join(receipt_rel)).expect("read tampered receipt");
+
+    let entry = manifest["receipts"]
+        .as_array_mut()
+        .expect("manifest receipts array")
+        .iter_mut()
+        .find(|entry| entry["path"] == receipt_rel)
+        .expect("tampered receipt is listed in the manifest");
+    entry["digest"]["value"] = json!(Digest::sha256(&receipt_bytes).value);
+    entry["size_bytes"] = json!(receipt_bytes.len());
+
+    manifest["integrity"]["manifest_digest"]["value"] = json!("0".repeat(64));
+    let canonical = canonical_json_bytes(&manifest).expect("canonical manifest bytes");
+    manifest["integrity"]["manifest_digest"]["value"] = json!(Digest::sha256(&canonical).value);
+
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).expect("serialize rewritten manifest"),
+    )
+    .expect("write rewritten manifest");
+}
+
+#[test]
+fn confidence_explain_hard_fails_when_signed_bundle_manifest_digests_are_rewritten() {
+    // Adversarial fixture for the digest-rewrite bypass: verify_bundle only
+    // proves digest SELF-CONSISTENCY, and every digest it checks can be
+    // recomputed offline without any key. An attacker who tampers a receipt
+    // AND rewrites the manifest digests sails through `bundle verify`; only
+    // the DSSE signature over the in-toto statement (which pins the
+    // pre-tamper manifest digest) is unforgeable without the signing key.
+    // `confidence explain` must therefore gate signed bundles on signature
+    // verification, and must visibly mark unsigned bundles as
+    // digest-self-consistency-only evidence.
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let root = workspace
+        .join("target")
+        .join("pramaan-confidence-rewrite-tamper-tests")
+        .join(format!("{}", std::process::id()));
+    if root.exists() {
+        fs::remove_dir_all(&root).expect("clean rewrite tamper output");
+    }
+    let bundle = root.join("bundle");
+    let keys = root.join("keys");
+    fs::create_dir_all(&keys).expect("create keys dir");
+
+    let pramaan = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pramaan"))
+            .current_dir(&workspace)
+            .args(args)
+            .output()
+            .expect("run pramaan")
+    };
+    let bundle_s = bundle.to_str().expect("utf-8 bundle path");
+
+    let verify = pramaan(&[
+        "verify",
+        "--base",
+        "HEAD",
+        "--head",
+        "HEAD",
+        "--out",
+        bundle_s,
+        "--skip-stage",
+        "static_checks",
+        "--skip-stage",
+        "oracle",
+        "--skip-stage",
+        "fuzz",
+    ]);
+    assert!(
+        verify.status.success(),
+        "verify failed\nstderr:\n{}",
+        String::from_utf8_lossy(&verify.stderr)
+    );
+
+    // Unsigned bundle: confidence must visibly record that integrity rests
+    // on digest self-consistency only — not silently equate it with signed
+    // evidence, and not hard-fail either (unsigned is legitimate here).
+    let unsigned_out = root.join("unsigned-confidence");
+    let explain_unsigned = pramaan(&[
+        "confidence",
+        "explain",
+        bundle_s,
+        "--out",
+        unsigned_out.to_str().expect("utf-8 out path"),
+    ]);
+    assert!(
+        explain_unsigned.status.success(),
+        "confidence explain on unsigned bundle failed\nstderr:\n{}",
+        String::from_utf8_lossy(&explain_unsigned.stderr)
+    );
+    let unsigned_confidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(unsigned_out.join("confidence.json")).expect("read unsigned confidence"),
+    )
+    .expect("unsigned confidence json");
+    assert_ne!(
+        unsigned_confidence["decision"], "fail",
+        "an intact unsigned bundle must not hard-fail: {unsigned_confidence}"
+    );
+    assert!(
+        unsigned_confidence["limitations"]
+            .as_array()
+            .expect("limitations array")
+            .iter()
+            .any(|item| item
+                .as_str()
+                .is_some_and(|s| s.contains("digest self-consistency only"))),
+        "unsigned bundle must carry a visible integrity-basis limitation: {unsigned_confidence}"
+    );
+
+    // Sign the bundle, then replay the attacker.
+    let gen = pramaan(&[
+        "key",
+        "generate",
+        "--out-dir",
+        keys.to_str().expect("utf-8 keys path"),
+        "--name",
+        "k",
+    ]);
+    assert!(
+        gen.status.success(),
+        "key generate failed\nstderr:\n{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+    let sign = pramaan(&[
+        "bundle",
+        "sign",
+        bundle_s,
+        "--key",
+        keys.join("k.json").to_str().expect("utf-8 key path"),
+    ]);
+    assert!(
+        sign.status.success(),
+        "bundle sign failed\nstderr:\n{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+
+    // Attacker: hide the claim-scope receipt's residual risks, then make the
+    // manifest digest-self-consistent again without the signing key.
+    let receipt_rel = "receipts/claim-scope.receipt.json";
+    let receipt_path = bundle.join(receipt_rel);
+    let mut receipt: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt_path).expect("read receipt")).expect("receipt");
+    let hidden = receipt["residual_risks"].take();
+    assert!(
+        !hidden.as_array().expect("residual risks").is_empty(),
+        "fixture receipt should have residual risks worth hiding"
+    );
+    receipt["residual_risks"] = json!([]);
+    fs::write(
+        &receipt_path,
+        serde_json::to_vec_pretty(&receipt).expect("serialize tampered receipt"),
+    )
+    .expect("write tampered receipt");
+    rewrite_manifest_digests_like_an_attacker(&bundle, receipt_rel);
+
+    // The digest layer alone accepts the forgery — this is the bypass.
+    let digest_verify = pramaan(&["bundle", "verify", bundle_s]);
+    assert!(
+        digest_verify.status.success(),
+        "digest self-consistency should pass after the attacker's rewrite (that is the bypass):\n{}",
+        String::from_utf8_lossy(&digest_verify.stderr)
+    );
+
+    // Confidence must fail closed anyway, via the signature gate.
+    let conf_out = root.join("tampered-confidence");
+    let explain = pramaan(&[
+        "confidence",
+        "explain",
+        bundle_s,
+        "--out",
+        conf_out.to_str().expect("utf-8 out path"),
+    ]);
+    assert!(
+        explain.status.success(),
+        "confidence explain is descriptive and should still exit 0\nstderr:\n{}",
+        String::from_utf8_lossy(&explain.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&explain.stdout).contains("decision: fail"),
+        "digest-rewritten signed bundle must hard-fail: {}",
+        String::from_utf8_lossy(&explain.stdout)
+    );
+    let confidence: serde_json::Value = serde_json::from_slice(
+        &fs::read(conf_out.join("confidence.json")).expect("read confidence json"),
+    )
+    .expect("confidence json");
+    assert_eq!(confidence["decision"], "fail");
+    assert_eq!(confidence["receipt_count"], 0);
+    assert!(
+        confidence["hard_gates"]
+            .as_array()
+            .expect("hard gates")
+            .iter()
+            .any(|gate| gate["id"] == "HG-BUNDLE-TAMPER-001"),
+        "signature-detected tamper must surface as the integrity hard gate: {confidence}"
+    );
+    assert!(
+        confidence["votes"].as_array().expect("votes").is_empty(),
+        "no receipt from the forged bundle may vote: {confidence}"
+    );
 }
 
 #[test]

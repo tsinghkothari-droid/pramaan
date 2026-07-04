@@ -81,10 +81,39 @@ confidence never reads or votes on receipt content from that bundle. It
 instead emits a dedicated hard-fail artifact (`HG-BUNDLE-TAMPER-001`, zero
 votes, `receipt_count: 0`) and does not rewrite the bundle manifest, so a
 bundle that already failed integrity is never silently re-hashed into a
-falsely "healed" one. `confidence explain` still exits `0` (it is a
-descriptive command, matching its behavior for any other `fail` decision);
-the tamper is reported through the artifact's `decision` field and hard gate,
-plus a stderr line naming the integrity error.
+falsely "healed" one.
+
+Digest verification alone proves **self-consistency only**: every digest it
+checks — per-receipt digests and `integrity.manifest_digest` — can be
+recomputed offline, without any key, by whoever rewrote the receipts. So for
+a bundle whose manifest claims signing status `signed`, `confidence explain`
+also runs full DSSE signature verification (the same chain as
+`pramaan bundle verify-signature`, unpinned). The signed in-toto statement
+pins the pre-tamper manifest digest, which a manifest-rewriting attacker
+cannot regenerate without the signing key; any signature failure is treated
+as the same `HG-BUNDLE-TAMPER-001` hard fail. Unpinned embedded-key
+verification is tamper evidence, not identity proof (`docs/signing.md`) — a
+key-pinned `pramaan bundle verify-signature --public-key <key>` remains the
+authoritative identity check.
+
+For an **unsigned** bundle (no signing metadata, or status other than
+`signed`), digest self-consistency is the strongest check available, and
+unsigned bundles are legitimate in the normal pipeline
+(`verify` → `confidence explain` → `sign`, since signing is the final step
+and rebuilding the manifest invalidates an existing signature). Confidence
+does not hard-fail these; instead it appends a visible limitation to the
+artifact stating that integrity rests on digest self-consistency only and a
+tamper that also rewrites the manifest digests cannot be excluded.
+
+### Exit-code contract
+
+`pramaan confidence explain` is **descriptive**: it exits `0` for every
+decision, including a tamper-induced `fail` — uniform with its behavior for
+any other `fail` decision. Do not gate CI or scripts on its exit code. Gate
+on `pramaan bundle verify` / `pramaan bundle verify-signature` exit codes,
+or parse the `decision` field from the emitted `confidence.json`. The tamper
+evidence is reported through the artifact's `decision` and hard gate, plus a
+stderr line naming the integrity error.
 
 ## Statistical Notes
 

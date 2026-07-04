@@ -3431,7 +3431,7 @@ pub fn build_confidence_artifact(receipts: &[Receipt]) -> ConfidenceArtifact {
         let vote = vote_for_receipt(receipt);
         let weight = confidence_weight(receipt, &cluster);
         let seen = cluster_counts.entry(cluster.clone()).or_default();
-        let discount_percent = dependency_discount_percent(&cluster, *seen);
+        let discount_percent = per_vote_discount_percent(&cluster, *seen);
         let discounted_weight = ((u32::from(weight) * u32::from(discount_percent)) / 100) as u16;
         *seen += 1;
         cluster_stages
@@ -3582,8 +3582,12 @@ pub fn build_confidence_artifact(receipts: &[Receipt]) -> ConfidenceArtifact {
 }
 
 /// Builds a hard-fail confidence artifact for a bundle that failed integrity
-/// verification (tampered receipt/artifact content, digest mismatch, or a
-/// malformed manifest) before any receipt evidence is trusted or aggregated.
+/// verification (tampered receipt/artifact content, digest mismatch, a
+/// malformed manifest, or — for a bundle whose manifest claims signing
+/// status `signed` — failed DSSE signature verification) before any receipt
+/// evidence is trusted or aggregated. Digest checks alone are recomputable
+/// offline by an attacker who rewrites the manifest; the signature check is
+/// what a manifest-rewriter cannot forge without the signing key.
 ///
 /// `pramaan confidence explain` must call this instead of
 /// [`build_confidence_artifact`] once bundle-integrity verification fails.
@@ -3778,7 +3782,10 @@ fn confidence_weight(receipt: &Receipt, cluster: &str) -> u16 {
     }
 }
 
-fn dependency_discount_percent(cluster: &str, seen_count: usize) -> u8 {
+// Per-vote arithmetic discount applied inside build_confidence_artifact.
+// Distinct from ConfidenceDependencyCluster::dependency_discount_percent,
+// which is the representative per-cluster value reported in the artifact.
+fn per_vote_discount_percent(cluster: &str, seen_count: usize) -> u8 {
     match (cluster, seen_count) {
         (_, 0) => 100,
         ("test_quality", _) => 50,
