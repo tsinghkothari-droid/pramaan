@@ -56,8 +56,10 @@ categories, or missing verifier/CI-abuse coverage.
 
 The 100-scenario expansion remains open (`TASKS.md` P2 Adversarial Corpus and
 Evals). The Phase 40 machine-readable risk-family index lives at
-`corpus/risk-family-index.json` and is validated by
-`node scripts/check-corpus-risk-index.mjs`.
+`corpus/risk-family-index.json`; `node scripts/check-corpus-risk-index.mjs` is
+the manual/local sync check for it. The gate that runs automatically with the
+test suite is the Rust coverage test
+(`cargo test -p pramaan-core phase_33_adversarial_corpus`).
 
 ## Implemented Demo Scenarios
 

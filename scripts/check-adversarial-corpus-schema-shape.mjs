@@ -41,7 +41,7 @@ for (const scenario of corpus.scenarios) {
   if (!enums.replay_kind.has(scenario.replay_kind)) errors.push(`${scenario.id}: bad replay_kind enum ${scenario.replay_kind}`);
   if (!/^ADV-[0-9]{3}$/.test(scenario.id)) errors.push(`${scenario.id}: id fails pattern`);
   for (const risk of scenario.risk_ids ?? []) {
-    if (!/^R-[0-9]{3}$/.test(risk)) errors.push(`${scenario.id}: risk id fails pattern ${risk}`);
+    if (!/^R-(00[1-9]|0[1-9][0-9]|100)$/.test(risk)) errors.push(`${scenario.id}: risk id fails range ${risk}`);
   }
 }
 

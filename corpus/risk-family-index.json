@@ -7,13 +7,13 @@
       "family": "claim_scope",
       "risk_id_range": "R-001..R-010",
       "scenario_count": 20,
-      "risk_id_reference_count": 23
+      "risk_id_reference_count": 21
     },
     {
       "family": "oracle_integrity",
       "risk_id_range": "R-011..R-020",
-      "scenario_count": 9,
-      "risk_id_reference_count": 14
+      "scenario_count": 11,
+      "risk_id_reference_count": 16
     },
     {
       "family": "sandbox_reproducibility",
@@ -54,8 +54,8 @@
     {
       "family": "bundle_integrity",
       "risk_id_range": "R-081..R-090",
-      "scenario_count": 14,
-      "risk_id_reference_count": 20
+      "scenario_count": 20,
+      "risk_id_reference_count": 27
     },
     {
       "family": "ci_supply_chain",
@@ -77,12 +77,11 @@
     "R-005": 2,
     "R-007": 1,
     "R-008": 8,
-    "R-009": 2,
     "R-010": 3,
     "R-011": 4,
     "R-012": 2,
     "R-014": 3,
-    "R-017": 1,
+    "R-017": 3,
     "R-018": 2,
     "R-019": 2,
     "R-021": 1,
@@ -113,8 +112,8 @@
     "R-080": 3,
     "R-081": 3,
     "R-082": 1,
-    "R-087": 3,
-    "R-088": 1,
+    "R-087": 8,
+    "R-088": 3,
     "R-089": 3,
     "R-090": 9,
     "R-091": 2,

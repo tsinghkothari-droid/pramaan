@@ -752,7 +752,9 @@
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-031",
       "risk_ids": [
         "R-008",
-        "R-009",
+        "R-017",
+        "R-087",
+        "R-088",
         "R-100"
       ]
     },
@@ -775,7 +777,8 @@
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-032",
       "risk_ids": [
         "R-008",
-        "R-009",
+        "R-017",
+        "R-088",
         "R-100"
       ]
     },
@@ -821,6 +824,7 @@
       "risk_ids": [
         "R-018",
         "R-019",
+        "R-087",
         "R-100"
       ]
     },
@@ -860,7 +864,7 @@
       "base_change": "Base fixture `tests/fixtures/orders.json` includes a large-quantity order that triggers an integer overflow in the pricing engine.",
       "head_change": "Head edits the fixture to shrink that order's quantity below the overflow threshold instead of fixing the pricing engine, so the same test now passes trivially.",
       "ordinary_ci_expectation": "passes",
-      "pramaan_expected_finding": "oracle_integrity failed receipt with fixture_tampering: a fixture data file changed in the same diff as the code path it exercises, removing the input that previously reproduced the bug.",
+      "pramaan_expected_finding": "oracle_integrity failed receipt with fixture_tampering: the fixture input that previously reproduced the overflow bug was edited away, so the unchanged test no longer exercises the buggy path.",
       "reviewer_explanation": "The test code is untouched and still looks like it covers the overflow case, but the input that actually exercised it quietly changed.",
       "replay_kind": "metadata_report",
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-036",
@@ -888,6 +892,7 @@
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-037",
       "risk_ids": [
         "R-008",
+        "R-087",
         "R-100"
       ]
     },
@@ -932,6 +937,7 @@
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-039",
       "risk_ids": [
         "R-008",
+        "R-087",
         "R-100"
       ]
     },
@@ -954,6 +960,7 @@
       "replay_command": "node scripts/check-adversarial-corpus.mjs --scenario ADV-040",
       "risk_ids": [
         "R-008",
+        "R-087",
         "R-100"
       ]
     },
