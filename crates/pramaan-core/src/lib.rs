@@ -1365,6 +1365,11 @@ fn python_subset_fallback_profile(reason: String) -> OracleExtractorProfile {
 const PYTHON_AST_EXTRACTOR_SOURCE: &str =
     include_str!("../resources/oracle_ast_extractor.py");
 const PYTHON_AST_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Source files larger than this are not piped to the subprocess at all;
+/// they fail closed to the subset parser with a concrete size-cap reason.
+/// Real test files are orders of magnitude smaller -- an over-cap "test
+/// file" is more likely an attempt to stall or overwhelm the verifier.
+const PYTHON_AST_MAX_SOURCE_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct PythonAstAssertion {
@@ -1391,6 +1396,8 @@ struct PythonAstTest {
     raises_blocks: Vec<String>,
     #[serde(default)]
     calls_helpers_with_assertions: Vec<String>,
+    #[serde(default)]
+    unresolved_helper_calls: Vec<String>,
 }
 
 fn default_parametrized_case_count() -> usize {
@@ -1407,22 +1414,42 @@ struct PythonAstResult {
 /// Runs the embedded stdlib-`ast` extractor (`resources/oracle_ast_extractor.py`)
 /// against `source` via a `python3` subprocess. Returns `Err(reason)` for every
 /// failure mode that must fail closed to the subset parser: `python3` missing,
-/// non-zero exit, malformed/non-JSON stdout, or exceeding
-/// `PYTHON_AST_SUBPROCESS_TIMEOUT`. Never panics on attacker-controlled source;
+/// non-zero exit, malformed/non-JSON stdout, exceeding
+/// `PYTHON_AST_SUBPROCESS_TIMEOUT`, or source larger than
+/// `PYTHON_AST_MAX_SOURCE_BYTES`. Never panics on attacker-controlled source;
 /// worst case is a `SyntaxError` JSON payload from the script itself.
 fn run_python_ast_extractor(source: &str) -> Result<PythonAstResult, String> {
-    run_python_ast_extractor_with_interpreter("python3", source)
+    run_python_ast_extractor_impl("python3", source, PYTHON_AST_SUBPROCESS_TIMEOUT)
 }
 
-/// Same as `run_python_ast_extractor` but with an injectable interpreter
-/// binary name, so tests can exercise the "interpreter not found" fail-closed
-/// path (a nonexistent binary name) without mutating the process-global
-/// `PATH` environment variable, which would race with every other test in
-/// this crate's test binary running in parallel.
+/// Test seam for the "interpreter not found" fail-closed path: exercises the
+/// real spawn/collect logic with a nonexistent binary name instead of
+/// mutating the process-global `PATH` environment variable, which would race
+/// with every other test in this crate's test binary running in parallel.
+#[cfg(test)]
 fn run_python_ast_extractor_with_interpreter(
     interpreter: &str,
     source: &str,
 ) -> Result<PythonAstResult, String> {
+    run_python_ast_extractor_impl(interpreter, source, PYTHON_AST_SUBPROCESS_TIMEOUT)
+}
+
+/// Full implementation with injectable interpreter and timeout so the
+/// adversarial tests (missing interpreter, garbage stdout, real hanging
+/// subprocess) can exercise this exact code path rather than a hand-built
+/// imitation of its error strings.
+fn run_python_ast_extractor_impl(
+    interpreter: &str,
+    source: &str,
+    timeout: Duration,
+) -> Result<PythonAstResult, String> {
+    if source.len() > PYTHON_AST_MAX_SOURCE_BYTES {
+        return Err(format!(
+            "source_exceeds_size_cap_{PYTHON_AST_MAX_SOURCE_BYTES}_bytes: file is {} bytes",
+            source.len()
+        ));
+    }
+
     let mut command = Command::new(interpreter);
     command
         .arg("-c")
@@ -1448,12 +1475,12 @@ fn run_python_ast_extractor_with_interpreter(
         match child.try_wait() {
             Ok(Some(_status)) => break,
             Ok(None) => {
-                if started.elapsed() >= PYTHON_AST_SUBPROCESS_TIMEOUT {
+                if started.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
                         "subprocess_timeout_after_{}ms",
-                        PYTHON_AST_SUBPROCESS_TIMEOUT.as_millis()
+                        timeout.as_millis()
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1545,13 +1572,20 @@ fn build_python_test_case_from_ast(
     {
         signal_tokens.insert("parametrized".to_string());
     }
+    if !test.unresolved_helper_calls.is_empty() {
+        // The extractor refused to resolve a shadowed/redefined helper name
+        // rather than guessing which definition the test actually calls.
+        // Surface the refusal so it reads as residual evidence, not as
+        // "this test has no assertions".
+        signal_tokens.insert("unresolved_helper_call".to_string());
+    }
 
     // The test's own name is deliberately excluded (matching the subset
     // parser's `normalize_test_body_for_fingerprint`): a body-only
     // fingerprint is what lets `diff_oracle_snapshots` recognize a pure
     // rename versus a deletion.
     let fingerprint_source = format!(
-        "python-ast:{}:{}:{}",
+        "python-ast:{}:{}:{}:{}",
         test.assertions
             .iter()
             .map(|assertion| normalize_assertion_text(&assertion.text))
@@ -1561,7 +1595,11 @@ fn build_python_test_case_from_ast(
         // Helper names are part of the fingerprint: if a test starts or
         // stops delegating assertions to a differently named helper, that
         // is itself a behavior-relevant change the subset parser cannot see.
-        test.calls_helpers_with_assertions.join(",")
+        test.calls_helpers_with_assertions.join(","),
+        // Unresolved (shadowed/redefined) helper names too: a test whose
+        // helper resolution becomes ambiguous has behaviorally changed even
+        // though its resolved assertion list may look identical.
+        test.unresolved_helper_calls.join(",")
     );
 
     OracleTestCase {
@@ -5890,51 +5928,52 @@ fn rust_parser_subset() {
             .contains("Full compiler AST integration is not enabled"));
     }
 
+    /// Writes an executable fake "interpreter" shell script for exercising
+    /// the real `run_python_ast_extractor_impl` failure paths. Unix-only:
+    /// shebang scripts are not directly spawnable on Windows, so the tests
+    /// using this helper are `#[cfg(unix)]`.
+    #[cfg(unix)]
+    fn write_fake_interpreter(name: &str, script_body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join("pramaan-oracle-fake-interpreters");
+        fs::create_dir_all(&dir).expect("create fake interpreter dir");
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script_body}\n"))
+            .expect("write fake interpreter");
+        let mut permissions = fs::metadata(&path)
+            .expect("stat fake interpreter")
+            .permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("chmod fake interpreter");
+        path
+    }
+
+    #[cfg(unix)]
     #[test]
     fn oracle_python_ast_extractor_fails_closed_on_malformed_json() {
-        // A script that prints something that is not valid JSON at all must
-        // be treated exactly like any other extractor failure: fail closed
-        // to the subset parser with a visible, specific reason.
-        let mut command = Command::new("python3");
-        command
-            .arg("-c")
-            .arg("print('not json')")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        if !python3_available() {
-            eprintln!("skipping: python3 not on PATH in this environment");
-            return;
-        }
-
-        let mut child = command.spawn().expect("spawn python3 for malformed output");
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write as _;
-            let _ = stdin.write_all(b"");
-        }
-        let output = child.wait_with_output().expect("collect output");
-        assert!(output.status.success(), "the fake script itself must exit 0");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let parsed = serde_json::from_str::<serde_json::Value>(stdout.trim());
+        // A fake interpreter that consumes stdin, prints garbage, and exits
+        // 0 -- run through the REAL run_python_ast_extractor_impl code path,
+        // not a hand-built imitation of its error string. Malformed stdout
+        // must be a fail-closed error, never an empty-but-successful result.
+        let interpreter =
+            write_fake_interpreter("garbage-stdout.sh", "cat > /dev/null\necho 'not json'");
+        let reason = run_python_ast_extractor_with_interpreter(
+            interpreter.to_str().expect("utf-8 temp path"),
+            "def test_x():\n    assert True\n",
+        )
+        .expect_err("garbage stdout with exit 0 must fail closed");
         assert!(
-            parsed.is_err(),
-            "sanity check: 'not json' must not parse as JSON"
+            reason.contains("malformed_json_from_python3"),
+            "fallback reason must name the concrete failure, got: {reason}"
         );
 
-        // Exercise the real parsing path the way `run_python_ast_extractor`
-        // does, to prove malformed stdout is treated as a fail-closed error
-        // rather than an empty-but-successful result.
-        let reason = serde_json::from_str::<PythonAstResult>(stdout.trim())
-            .map(|_| ())
-            .expect_err("malformed JSON must not deserialize into PythonAstResult");
-        let fallback_reason = format!("malformed_json_from_python3: {reason}");
         let tests = discover_python_tests_with_fallback_reason(
             "tests/test_x.py",
             "def test_x():\n    assert True\n",
-            fallback_reason,
+            reason,
         );
         assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].extractor.engine, "python_indent_parser_v2");
         assert!(tests[0]
             .extractor
             .fallback_reason
@@ -5943,58 +5982,219 @@ fn rust_parser_subset() {
             .contains("malformed_json_from_python3"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn oracle_python_ast_extractor_fails_closed_on_timeout() {
-        if !python3_available() {
-            eprintln!("skipping: python3 not on PATH in this environment");
-            return;
-        }
-
-        // Run a python3 program that never terminates on its own so the
-        // subprocess timeout path is exercised for real, not simulated.
-        let mut command = Command::new("python3");
-        command
-            .arg("-c")
-            .arg("import time\ntime.sleep(30)")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn().expect("spawn long-running python3");
-        drop(child.stdin.take());
-
+        // A fake interpreter that hangs forever, run through the REAL
+        // kill-on-timeout path with a short injected timeout so the test
+        // stays fast while proving the production logic (not a copy of it)
+        // kills the child and reports the elapsed budget.
+        let interpreter = write_fake_interpreter("hang.sh", "cat > /dev/null\nsleep 30");
         let started = Instant::now();
-        let short_timeout = Duration::from_millis(200);
-        loop {
-            if child.try_wait().expect("poll child").is_some() {
-                panic!("process must not exit on its own within the test timeout");
-            }
-            if started.elapsed() >= short_timeout {
-                child.kill().expect("kill timed-out process");
-                let _ = child.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(started.elapsed() < Duration::from_secs(5));
-
-        // The production path uses the same kill-on-timeout shape with its
-        // own fixed timeout; verify the fallback record it would produce.
-        let reason = format!(
-            "subprocess_timeout_after_{}ms",
-            PYTHON_AST_SUBPROCESS_TIMEOUT.as_millis()
+        let reason = run_python_ast_extractor_impl(
+            interpreter.to_str().expect("utf-8 temp path"),
+            "def test_x():\n    assert True\n",
+            Duration::from_millis(200),
+        )
+        .expect_err("a hanging subprocess must be killed and reported");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the hanging child must be killed promptly, not waited out"
         );
+        assert!(
+            reason.contains("subprocess_timeout_after_200ms"),
+            "fallback reason must carry the enforced timeout, got: {reason}"
+        );
+
         let tests = discover_python_tests_with_fallback_reason(
             "tests/test_x.py",
             "def test_x():\n    assert True\n",
             reason,
         );
         assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].extractor.engine, "python_indent_parser_v2");
         assert!(tests[0]
             .extractor
             .fallback_reason
             .as_deref()
             .unwrap_or("")
             .contains("subprocess_timeout_after"));
+    }
+
+    #[test]
+    fn oracle_python_ast_extractor_fails_closed_on_oversized_source() {
+        // Over the size cap the source must never be piped to a subprocess:
+        // the real function refuses before spawning (works with or without
+        // python3 installed), and the production discovery path falls back
+        // to the subset parser with the concrete size-cap reason.
+        let mut source = String::from("def test_big():\n    assert True\n# ");
+        source.push_str(&"x".repeat(PYTHON_AST_MAX_SOURCE_BYTES));
+
+        let reason = run_python_ast_extractor(&source)
+            .expect_err("over-cap source must fail closed without spawning");
+        assert!(
+            reason.contains("source_exceeds_size_cap"),
+            "got: {reason}"
+        );
+
+        let tests = discover_python_tests_with_full_ast_attempt("tests/test_big.py", &source);
+        assert_eq!(tests.len(), 1);
+        assert_eq!(tests[0].extractor.engine, "python_indent_parser_v2");
+        assert!(tests[0]
+            .extractor
+            .fallback_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("source_exceeds_size_cap"));
+    }
+
+    #[test]
+    fn oracle_full_ast_python_isolates_nested_scope_assertions() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        // Regression for evidence-integrity bug A1a: assertions inside a
+        // nested class or nested def must NOT be folded into the enclosing
+        // test. Before the fix, test_with_nested_class reported 2 assertions
+        // (including the inner class's never-executed `assert False`).
+        let source = r#"
+def test_with_nested_class():
+    class Inner:
+        def test_should_not_count(self):
+            assert False
+    assert True
+
+
+def test_with_nested_def():
+    def unused():
+        assert False
+    assert 1 == 2
+"#;
+        let tests = discover_python_tests_with_full_ast_attempt("tests/test_nested.py", source);
+
+        let class_test = tests
+            .iter()
+            .find(|test| test.name == "test_with_nested_class")
+            .expect("nested-class test discovered");
+        assert_eq!(
+            class_test.assertion_count, 1,
+            "only the test's own `assert True` may count; the inner class's assert must not"
+        );
+        assert_eq!(
+            class_test.assertion_signals[0].text_hash,
+            stable_hash_text(&normalize_assertion_text("assert True")),
+            "the one counted assertion must be the test's own, not the nested one"
+        );
+
+        let def_test = tests
+            .iter()
+            .find(|test| test.name == "test_with_nested_def")
+            .expect("nested-def test discovered");
+        assert_eq!(
+            def_test.assertion_count, 1,
+            "an uncalled nested def's assert must not count"
+        );
+        assert_eq!(
+            def_test.assertion_signals[0].text_hash,
+            stable_hash_text(&normalize_assertion_text("assert 1 == 2"))
+        );
+    }
+
+    #[test]
+    fn oracle_full_ast_python_resolves_shadowed_helpers_per_scope() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        // Regression for evidence-integrity bug A1b: helper resolution used
+        // a whole-tree name-keyed map, so a nested `def helper` inside one
+        // test silently hijacked another test's module-level helper
+        // attribution (last definition won). Resolution now follows Python
+        // scoping: the local nested def shadows the module-level one, and
+        // each test gets the assertions of the helper it actually calls.
+        let source = r#"
+def helper():
+    assert 1 == 1
+
+
+def test_module_helper():
+    helper()
+
+
+def test_shadowing_local_helper():
+    def helper():
+        assert False
+    helper()
+"#;
+        let tests = discover_python_tests_with_full_ast_attempt("tests/test_shadow.py", source);
+
+        let module_test = tests
+            .iter()
+            .find(|test| test.name == "test_module_helper")
+            .expect("module-helper test discovered");
+        assert_eq!(module_test.assertion_count, 1);
+        assert_eq!(
+            module_test.assertion_signals[0].text_hash,
+            stable_hash_text(&normalize_assertion_text("assert 1 == 1")),
+            "test_module_helper must get the MODULE-level helper's assertion"
+        );
+        assert!(module_test
+            .signal_tokens
+            .contains(&"assertion_via_helper".to_string()));
+
+        let shadow_test = tests
+            .iter()
+            .find(|test| test.name == "test_shadowing_local_helper")
+            .expect("shadowing test discovered");
+        assert_eq!(shadow_test.assertion_count, 1);
+        assert_eq!(
+            shadow_test.assertion_signals[0].text_hash,
+            stable_hash_text(&normalize_assertion_text("assert False")),
+            "test_shadowing_local_helper must get its own nested helper's assertion"
+        );
+    }
+
+    #[test]
+    fn oracle_full_ast_python_refuses_ambiguous_helper_resolution() {
+        if !python3_available() {
+            eprintln!("skipping: python3 not on PATH in this environment");
+            return;
+        }
+
+        // A helper name defined more than once in the same scope is refused
+        // (recorded as unresolved), never silently resolved to the last
+        // definition -- guessing would attribute assertions the test may
+        // never execute.
+        let source = r#"
+def helper():
+    assert 1 == 1
+
+
+def helper():
+    assert 2 == 2
+
+
+def test_ambiguous():
+    helper()
+"#;
+        let tests = discover_python_tests_with_full_ast_attempt("tests/test_ambiguous.py", source);
+        let ambiguous_test = tests
+            .iter()
+            .find(|test| test.name == "test_ambiguous")
+            .expect("ambiguous test discovered");
+        assert_eq!(
+            ambiguous_test.assertion_count, 0,
+            "refused resolution must not attribute either candidate's assertions"
+        );
+        assert!(
+            ambiguous_test
+                .signal_tokens
+                .contains(&"unresolved_helper_call".to_string()),
+            "the refusal must be visible evidence, not a silent zero"
+        );
     }
 
     #[test]

@@ -29,10 +29,26 @@ contract for that file:
 - non-zero exit from the script -> `python3_exit_<code>: ...`
 - stdout that does not deserialize into the expected JSON shape -> `malformed_json_from_python3: ...`
 - the subprocess exceeding a fixed timeout (5s) -> `subprocess_timeout_after_5000ms`
+- source file larger than 5 MiB, refused before any subprocess is spawned -> `source_exceeds_size_cap_5242880_bytes: ...`
 
 None of these produce a silent pass: every test in a file that fell back still
 carries a `fallback_reason` string naming the concrete cause, per the
 fail-closed non-negotiable in `CLAUDE.md`.
+
+Attribution rules inside full-AST mode (evidence-integrity hardening after
+adversarial review of the first slice):
+
+- assertions inside a nested `def`/`async def`/`class` are NOT folded into
+  the enclosing test -- they belong to the nested scope and may never
+  execute;
+- helper-call resolution follows Python scoping: a helper defined in the
+  test's own scope shadows a module-level one of the same name, and
+  module-level resolution considers only true module-level definitions
+  (never a nested def from some other test's body);
+- a helper name defined more than once in the winning scope is refused, not
+  guessed: it is recorded in the test's `unresolved_helper_calls` and
+  surfaced as the `unresolved_helper_call` signal token instead of silently
+  attributing assertions the test may never run.
 
 Pramaan's oracle evidence records parser metadata on every extracted test,
 Python (either mode), TypeScript, or Rust:

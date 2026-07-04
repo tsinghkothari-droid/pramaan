@@ -36,12 +36,23 @@ function the test calls. Full-AST mode resolves the call and walks the
 helper's body, and marks those assertions with the `assertion_via_helper`
 signal token so the delta is visible in evidence, not just in code.
 
+**Scope-correct attribution.** Assertions are attributed only to the scope
+they belong to: an `assert` inside a nested `def` or `class` within a test is
+never folded into the test's own assertion list (it may never execute).
+Helper-call resolution follows Python scoping -- a helper defined in the
+test's own body shadows a module-level one of the same name -- and a helper
+name defined more than once in the winning scope is refused, not guessed:
+the refusal is recorded in `unresolved_helper_calls` and surfaced as the
+`unresolved_helper_call` signal token.
+
 **Fail-closed fallback.** When `python3` is not on `PATH`, the subprocess
-exits non-zero, its stdout is not valid JSON, or it does not finish within the
-fixed subprocess timeout, Python falls back to the deterministic subset
-parser -- the same one TypeScript and Rust always use -- and the concrete
-failure reason (e.g. `python3_unavailable: ...`, `malformed_json_from_python3:
-...`, `subprocess_timeout_after_5000ms`) is recorded in that test's
+exits non-zero, its stdout is not valid JSON, it does not finish within the
+fixed subprocess timeout, or the source file exceeds the 5 MiB size cap
+(refused before spawning anything), Python falls back to the deterministic
+subset parser -- the same one TypeScript and Rust always use -- and the
+concrete failure reason (e.g. `python3_unavailable: ...`,
+`malformed_json_from_python3: ...`, `subprocess_timeout_after_5000ms`,
+`source_exceeds_size_cap_5242880_bytes: ...`) is recorded in that test's
 `extractor.fallback_reason`. The fallback is never silent and never looks like
 success: `evidence_label` reverts to `parser_backed_subset_not_full_python_ast`
 and `engine` reverts to `python_indent_parser_v2` for every test in that file.

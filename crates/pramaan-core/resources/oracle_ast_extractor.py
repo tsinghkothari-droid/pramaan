@@ -31,11 +31,19 @@ Contract (consumed by ``discover_python_tests_via_ast`` in
              "from_helper": false}
           ],
           "raises_blocks": ["ValueError", ...],
-          "calls_helpers_with_assertions": ["helper_name", ...]
+          "calls_helpers_with_assertions": ["helper_name", ...],
+          "unresolved_helper_calls": ["shadowed_or_redefined_name", ...]
         }
       ],
       "errors": []
     }
+
+Scope rules: assertions are attributed only to the scope they are defined
+in -- nested ``def``/``class`` bodies inside a test are never folded into
+the test's own assertion list. Helper calls resolve like Python names do
+(a helper defined in the test's own scope shadows a module-level one); a
+name defined more than once in the winning scope is refused, not guessed,
+and recorded in ``unresolved_helper_calls``.
 
 On any parse failure the script writes ``{"error": "<message>"}`` to stdout
 and exits with a non-zero status; the Rust caller treats that as a fail-closed
@@ -109,14 +117,30 @@ def classify_unittest_call(attr_name):
 
 
 class AssertionCollector(ast.NodeVisitor):
-    """Walks a function body (including nested loops/branches/with-blocks)."""
+    """Walks a function body (including nested loops/branches/with-blocks).
+
+    Scope discipline: does NOT recurse into nested ``def``/``async def``/
+    ``class`` bodies. An assertion inside a nested scope belongs to that
+    scope, not to the enclosing test -- folding it in would let code that
+    never executes (e.g. an unused inner class with ``assert False``)
+    inflate or corrupt the enclosing test's assertion evidence.
+    """
 
     def __init__(self):
         self.assertions = []
         self.raises_blocks = []
         self.helper_calls = []
 
-    def visit_Assert(self, node):  # noqa: N802 (ast visitor naming contract)
+    def visit_FunctionDef(self, node):  # noqa: N802 (ast visitor naming contract)
+        return  # nested scope: its assertions are not this test's assertions
+
+    def visit_AsyncFunctionDef(self, node):  # noqa: N802
+        return  # nested scope
+
+    def visit_ClassDef(self, node):  # noqa: N802
+        return  # nested scope
+
+    def visit_Assert(self, node):  # noqa: N802
         self.assertions.append({"kind": "assert_stmt", "text": unparse(node), "from_helper": False})
         self.generic_visit(node)
 
@@ -149,12 +173,50 @@ class AssertionCollector(ast.NodeVisitor):
         self.generic_visit(node)
 
 
-def collect_top_level_functions(tree):
-    return {
-        node.name: node
-        for node in ast.walk(tree)
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
+AMBIGUOUS = object()  # sentinel: same name defined more than once in a scope
+
+
+def collect_scope_functions(body, result=None):
+    """Function definitions visible in ONE scope.
+
+    Walks the given statement list, descending through control-flow blocks
+    (``if``/``for``/``while``/``with``/``try``) but never into nested
+    ``def``/``async def``/``class`` bodies -- those introduce new scopes
+    whose names are not visible to the caller's scope. A name defined more
+    than once in the same scope maps to the AMBIGUOUS sentinel: resolving it
+    would require flow analysis we do not do, so we refuse to guess rather
+    than silently taking the last definition.
+    """
+    if result is None:
+        result = {}
+    for statement in body:
+        if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            result[statement.name] = (
+                AMBIGUOUS if statement.name in result else statement
+            )
+        elif isinstance(statement, ast.ClassDef):
+            continue  # class body is a different scope; methods are not bare names
+        else:
+            for field in ("body", "orelse", "finalbody"):
+                collect_scope_functions(getattr(statement, field, []), result)
+            for handler in getattr(statement, "handlers", []):
+                collect_scope_functions(handler.body, result)
+    return result
+
+
+def collect_module_level_functions(tree):
+    """Module-scope function definitions only (direct children of Module).
+
+    Deliberately NOT ast.walk: walking the whole tree would collapse
+    same-named functions from unrelated scopes into one name-keyed entry,
+    letting a nested helper inside one test silently hijack another test's
+    helper-assertion attribution.
+    """
+    result = {}
+    for node in ast.iter_child_nodes(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            result[node.name] = AMBIGUOUS if node.name in result else node
+    return result
 
 
 def iter_test_candidates(tree):
@@ -170,7 +232,7 @@ def iter_test_candidates(tree):
 
 def extract(source):
     tree = ast.parse(source)
-    all_functions = collect_top_level_functions(tree)
+    module_functions = collect_module_level_functions(tree)
     tests = []
 
     for node in iter_test_candidates(tree):
@@ -200,9 +262,21 @@ def extract(source):
         for statement in node.body:
             collector.visit(statement)
 
+        # Helper resolution follows Python's scoping rules: a function
+        # defined in the test's own scope shadows a module-level function of
+        # the same name. Names defined more than once in the winning scope
+        # are AMBIGUOUS -- we record the refusal instead of guessing.
+        local_functions = collect_scope_functions(node.body)
         calls_helpers_with_assertions = []
+        unresolved_helper_calls = []
         for helper_name in sorted(set(collector.helper_calls)):
-            helper_node = all_functions.get(helper_name)
+            if helper_name in local_functions:
+                helper_node = local_functions[helper_name]
+            else:
+                helper_node = module_functions.get(helper_name)
+            if helper_node is AMBIGUOUS:
+                unresolved_helper_calls.append(helper_name)
+                continue
             if helper_node is None or helper_node is node:
                 continue
             helper_collector = AssertionCollector()
@@ -233,6 +307,7 @@ def extract(source):
                 "assertions": collector.assertions,
                 "raises_blocks": sorted(set(collector.raises_blocks)),
                 "calls_helpers_with_assertions": calls_helpers_with_assertions,
+                "unresolved_helper_calls": unresolved_helper_calls,
             }
         )
 
