@@ -421,9 +421,9 @@ AI coding agents and real reviewers. They are planned, not complete.
 - [x] Add `pramaan policy list`.
 - [x] Add `pramaan policy explain --profile <id>`.
 - [x] Add GitHub Action `policy-profile` input.
-- [ ] Add policy fixture bundles for pass, warn, fail, waiver, and
+- [x] Add policy fixture bundles for pass, warn, fail, waiver, and
   security-sensitive escalation.
-- [ ] Add parity tests between default Rust policy behavior and exported policy
+- [x] Add parity tests between default Rust policy behavior and exported policy
   fixtures.
 - [x] Document when each policy pack should be used.
 - [x] Keep policy packs as deterministic gates; no LLM judge can override hard
