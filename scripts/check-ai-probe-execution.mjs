@@ -57,6 +57,7 @@ for (const probe of rejected) {
 }
 
 let sandboxRunsChecked = 0;
+let rejectedRecordsChecked = 0;
 if (executionReportPath) {
   const report = JSON.parse(fs.readFileSync(executionReportPath, 'utf8'));
   const executions = Array.isArray(report.executions) ? report.executions : [];
@@ -65,17 +66,23 @@ if (executionReportPath) {
   }
   for (const execution of executions) {
     const spawned = execution.sandbox_status !== 'rejected_static';
-    if (!spawned) {
-      // Statically rejected probes never spawn a child process; sandbox_policy
-      // is optional evidence for them (present only if a policy was set up
-      // before the static rejection ran).
-      continue;
-    }
-    sandboxRunsChecked += 1;
     const policy = execution.sandbox_policy;
     if (!policy) {
-      failures.push(`${execution.probe_id} spawned a command but has no sandbox_policy evidence`);
+      // Every execution record must carry sandbox evidence — spawned runs
+      // prove the applied boundary; statically rejected probes prove that
+      // NO boundary was applied (enforced=false), so a lying enforced=true
+      // cannot hide among them.
+      failures.push(
+        spawned
+          ? `${execution.probe_id} spawned a command but has no sandbox_policy evidence`
+          : `${execution.probe_id} was statically rejected but has no sandbox_policy evidence`,
+      );
       continue;
+    }
+    if (spawned) {
+      sandboxRunsChecked += 1;
+    } else {
+      rejectedRecordsChecked += 1;
     }
     if (policy.schema_version !== 'pramaan.sandbox_policy_evidence.v1') {
       failures.push(`${execution.probe_id} sandbox_policy.schema_version is missing or unexpected`);
@@ -98,6 +105,24 @@ if (executionReportPath) {
     if (policy.enforced === false && (!Array.isArray(policy.limitations) || policy.limitations.length === 0)) {
       failures.push(`${execution.probe_id} sandbox_policy.enforced=false must carry a visible limitation`);
     }
+    // Cross-field consistency: `enforced: true` is a claim that the full
+    // boundary was applied and held — a lie unless the environment was
+    // actually scrubbed AND cleanup actually succeeded.
+    if (policy.enforced === true && policy.env_scrubbed !== true) {
+      failures.push(
+        `${execution.probe_id} sandbox_policy.enforced=true requires env_scrubbed=true (cannot claim an enforced boundary without a scrubbed environment)`,
+      );
+    }
+    if (policy.enforced === true && policy.cleanup_status !== 'success') {
+      failures.push(
+        `${execution.probe_id} sandbox_policy.enforced=true requires cleanup_status=success, got ${policy.cleanup_status}`,
+      );
+    }
+    if (!spawned && policy.enforced !== false) {
+      failures.push(
+        `${execution.probe_id} was statically rejected (no command spawned, no boundary applied) but claims enforced=${policy.enforced}`,
+      );
+    }
   }
 }
 
@@ -113,7 +138,9 @@ console.log(
   `AI probe execution validation ok: accepted=${accepted.length}, rejected=${rejected.length}, pending=${pending.length}`,
 );
 if (executionReportPath) {
-  console.log(`sandbox_policy checked for ${sandboxRunsChecked} spawned probe run(s)`);
+  console.log(
+    `sandbox_policy checked for ${sandboxRunsChecked} spawned probe run(s) and ${rejectedRecordsChecked} statically rejected record(s)`,
+  );
 } else {
   console.log('sandbox_policy not checked: no execution report path was provided');
 }

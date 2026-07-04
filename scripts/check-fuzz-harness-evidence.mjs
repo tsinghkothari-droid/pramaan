@@ -100,6 +100,15 @@ if (evidence.adapter_availability && evidence.adapter_availability.execution_sta
     if (policy.env_scrubbed === true && !Array.isArray(policy.allowlisted_vars)) {
       fail("sandbox_policy.allowlisted_vars must be an array when env_scrubbed is true");
     }
+    // Cross-field consistency: `enforced: true` is a claim that the full
+    // boundary was applied and held. It is a lie unless the environment was
+    // actually scrubbed AND cleanup actually succeeded.
+    if (policy.enforced === true && policy.env_scrubbed !== true) {
+      fail("sandbox_policy.enforced=true requires env_scrubbed=true (cannot claim an enforced boundary without a scrubbed environment)");
+    }
+    if (policy.enforced === true && policy.cleanup_status !== "success") {
+      fail(`sandbox_policy.enforced=true requires cleanup_status=success, got ${policy.cleanup_status}`);
+    }
   }
 }
 
