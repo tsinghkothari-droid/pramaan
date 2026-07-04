@@ -54,8 +54,15 @@ the smoke tests use:
 - `crates/pramaan-cli/tests/policy_parity.rs` — parity between the Rust
   built-ins and the exported artifacts: every `policy/*.json` must equal its
   Rust constructor exactly, and the `pramaan export rego` output must encode
-  the same gate sets and produce the same decision for all five fixtures
-  (structural text checks; no OPA runtime).
+  the same gate sets and produce the same decision as the Rust **default
+  (private-preview) profile** for all five fixtures — checked both
+  structurally and by evaluating the artifact in a real Rego interpreter
+  (regorus). The exported Rego encodes the default profile ONLY: it has no
+  `hard_gate_risk_ids`, so it does NOT reproduce `security-sensitive` or
+  `fintech-strict` escalation (the security fixture that hard-fails under
+  `security-sensitive` in Rust evaluates to `warning` under the exported
+  Rego). Do not wire the export into a downstream OPA/Conftest gate as a
+  substitute for a non-default profile; per-profile export is future work.
 
 Run them with:
 

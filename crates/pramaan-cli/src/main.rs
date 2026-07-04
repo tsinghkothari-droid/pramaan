@@ -2176,6 +2176,11 @@ fn run_export_rego(out: PathBuf) -> Result<()> {
         .with_context(|| format!("writing Rego policy {}", out.display()))?;
     println!("Pramaan Rego policy export complete");
     println!("rego: {}", out.display());
+    println!(
+        "note: encodes the DEFAULT (private-preview) profile only; it does not \
+         reproduce hard_gate_risk_ids escalation from security-sensitive or \
+         fintech-strict, so do not use it as a standalone gate for those profiles"
+    );
     Ok(())
 }
 
@@ -2263,6 +2268,12 @@ import rego.v1
 # Decision vocabulary matches the Rust policy outcome exactly:
 # passed | warning | failed. Evaluation is fail-closed: missing, skipped,
 # not-applicable, or budget-exhausted required evidence never passes.
+#
+# SCOPE: this encodes the DEFAULT (private-preview) profile only. It has no
+# hard_gate_risk_ids, so risk-id escalation from the security-sensitive or
+# fintech-strict profiles is NOT reproduced here — a bundle those profiles
+# hard-fail can evaluate to "warning" under this policy. Do not use this
+# artifact as a standalone gate for any non-default profile.
 
 hard_statuses := {"failed", "error", "timed_out"}
 
