@@ -3455,7 +3455,15 @@ pub fn build_confidence_artifact(receipts: &[Receipt]) -> ConfidenceArtifact {
                 });
             }
             ConfidenceVoteKind::Risky => {
-                let increase = i32::from(discounted_weight) / 2 + 80;
+                // The flat floor is discounted by the same dependency-cluster
+                // percentage as the weight term. Without this, oracle,
+                // mutation, and property/fuzz receipts flagging the same
+                // underlying test-quality weakness each add a fresh
+                // undiscounted +80 floor, so three correlated stages inflate
+                // risk far more than the discounted weights alone suggest
+                // (triple-counting one signal as three independent ones).
+                let floor = (80 * u32::from(discount_percent) / 100) as i32;
+                let increase = i32::from(discounted_weight) / 2 + floor;
                 risk_points += increase;
                 top_risk_drivers.push(ConfidenceDriver {
                     stage: receipt.stage.clone(),
