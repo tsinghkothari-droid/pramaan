@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.pramaan.dev/v1/dsse_envelope.schema.json",
+  "title": "Pramaan DSSE Envelope",
+  "description": "A DSSE v1 (Dead Simple Signing Envelope) over a Pramaan in-toto Statement. The payload is the base64-encoded in-toto Statement bytes; the signature is Ed25519 over PAE(payloadType, payload). Field names/casing follow the DSSE spec exactly.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["payload", "payloadType", "signatures"],
+  "properties": {
+    "payload": {
+      "type": "string",
+      "description": "Base64 (standard or URL-safe) of the serialized in-toto Statement bytes that were signed.",
+      "contentEncoding": "base64"
+    },
+    "payloadType": {
+      "type": "string",
+      "const": "application/vnd.in-toto+json",
+      "description": "DSSE payload type. Authenticated as part of the PAE to prevent cross-protocol confusion."
+    },
+    "signatures": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/signature" }
+    }
+  },
+  "$defs": {
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["keyid", "sig"],
+      "properties": {
+        "keyid": {
+          "type": "string",
+          "description": "Unauthenticated key hint. Pramaan uses sha256:<hex of raw public key>. MUST NOT be used for trust decisions.",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "sig": {
+          "type": "string",
+          "description": "Base64 (standard or URL-safe) of the raw 64-byte Ed25519 signature over the DSSE PAE.",
+          "contentEncoding": "base64"
+        }
+      }
+    }
+  }
+}

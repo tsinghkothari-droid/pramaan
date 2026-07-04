@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.pramaan.dev/v1/signing_key.schema.json",
+  "title": "Pramaan Ed25519 Key Files",
+  "description": "The JSON key files emitted by `pramaan key generate`. The private-key file holds secret material and is written with 0600 permissions; the public-key file is safe to share and pin.",
+  "oneOf": [
+    { "$ref": "#/$defs/private_key_file" },
+    { "$ref": "#/$defs/public_key_file" }
+  ],
+  "$defs": {
+    "key_id": {
+      "type": "string",
+      "description": "sha256:<hex> of the raw 32-byte Ed25519 public key.",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "private_key_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "algorithm",
+        "key_id",
+        "public_key_b64",
+        "private_key_b64",
+        "created",
+        "warning"
+      ],
+      "properties": {
+        "schema_version": { "type": "string", "const": "pramaan.signing_key.v1" },
+        "algorithm": { "type": "string", "const": "ed25519" },
+        "key_id": { "$ref": "#/$defs/key_id" },
+        "public_key_b64": {
+          "type": "string",
+          "description": "Base64 (standard) of the raw 32-byte Ed25519 public key."
+        },
+        "private_key_b64": {
+          "type": "string",
+          "description": "Base64 (standard) of the raw 32-byte Ed25519 private key seed. SECRET."
+        },
+        "created": { "type": "string", "format": "date-time" },
+        "warning": { "type": "string" }
+      }
+    },
+    "public_key_file": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_version", "algorithm", "key_id", "public_key_b64", "created"],
+      "properties": {
+        "schema_version": { "type": "string", "const": "pramaan.public_key.v1" },
+        "algorithm": { "type": "string", "const": "ed25519" },
+        "key_id": { "$ref": "#/$defs/key_id" },
+        "public_key_b64": {
+          "type": "string",
+          "description": "Base64 (standard) of the raw 32-byte Ed25519 public key."
+        },
+        "created": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}
