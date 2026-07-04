@@ -6,6 +6,222 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SANDBOX_EVIDENCE_SCHEMA_VERSION: &str = "pramaan.sandbox_evidence.v1";
+pub const SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION: &str = "pramaan.sandbox_policy_evidence.v1";
+
+/// Default env-var allowlist for scrubbed child processes: the minimum a
+/// Python/Node/Rust interpreter needs to start and locate itself. Callers
+/// may extend this with a small number of interpreter-specific extras
+/// (e.g. `PYTHONPATH`, `NODE_PATH`) — never with secrets or credentials.
+const BASE_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "LANG", "TMPDIR", "TEMP", "TMP"];
+
+fn is_allowlisted(key: &str, extra_allowlist: &[&str]) -> bool {
+    if BASE_ENV_ALLOWLIST.contains(&key) || key.starts_with("LC_") {
+        return true;
+    }
+    extra_allowlist.contains(&key)
+}
+
+/// Describes the hardened process-level sandbox boundary applied to a child
+/// process: a scrubbed environment allowlist and an isolated scratch working
+/// directory. This is process-level isolation only (env + cwd) — it is not an
+/// OS-level container or seccomp boundary (that is separate, larger-scoped
+/// future work).
+pub struct SandboxPolicy {
+    extra_allowlist: Vec<String>,
+    sandbox_root: PathBuf,
+}
+
+/// Evidence proving the sandbox boundary was applied to a child process.
+/// Fail-closed: if any part of the boundary could not be enforced, the
+/// corresponding field must honestly say so rather than silently reporting
+/// success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxPolicyEvidence {
+    pub schema_version: String,
+    pub env_scrubbed: bool,
+    pub vars_removed_count: usize,
+    pub allowlisted_vars: Vec<String>,
+    pub sandbox_root: String,
+    pub cleanup_status: SandboxCleanupStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
+    pub enforced: bool,
+    pub limitations: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxCleanupStatus {
+    Success,
+    Failed,
+    NotAttempted,
+}
+
+impl SandboxCleanupStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::NotAttempted => "not_attempted",
+        }
+    }
+}
+
+impl SandboxPolicyEvidence {
+    /// Fail-closed evidence for when the sandbox boundary could not be set
+    /// up at all (e.g. the scratch root could not be created). Never claim
+    /// `env_scrubbed: true` in this path.
+    pub fn unenforced(sandbox_root_attempt: &str, reason: String) -> Self {
+        Self {
+            schema_version: SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION.to_string(),
+            env_scrubbed: false,
+            vars_removed_count: 0,
+            allowlisted_vars: Vec::new(),
+            sandbox_root: sandbox_root_attempt.to_string(),
+            cleanup_status: SandboxCleanupStatus::NotAttempted,
+            cleanup_error: None,
+            enforced: false,
+            limitations: vec![format!("Sandbox policy could not be enforced: {reason}")],
+        }
+    }
+}
+
+impl SandboxPolicy {
+    /// Creates a per-run scratch root under `parent_dir` and a policy bound
+    /// to it. `extra_allowlist` names additional env vars the interpreter
+    /// needs (e.g. `PYTHONPATH`, `NODE_PATH`) beyond the base allowlist
+    /// (PATH, HOME, LANG, LC_*, TMPDIR/TEMP/TMP).
+    pub fn create(parent_dir: &Path, run_label: &str, extra_allowlist: &[&str]) -> std::io::Result<Self> {
+        let sandbox_root = parent_dir.join(unique_dir_name(&format!("sandbox-{run_label}")));
+        fs::create_dir_all(&sandbox_root)?;
+        Ok(Self {
+            extra_allowlist: extra_allowlist.iter().map(|item| item.to_string()).collect(),
+            sandbox_root,
+        })
+    }
+
+    /// Binds a policy to a scratch root the caller already created and
+    /// uniquely named (e.g. a per-probe-id directory). Creates the directory
+    /// if it does not already exist.
+    pub fn for_existing_root(
+        sandbox_root: impl Into<PathBuf>,
+        extra_allowlist: &[&str],
+    ) -> std::io::Result<Self> {
+        let sandbox_root = sandbox_root.into();
+        fs::create_dir_all(&sandbox_root)?;
+        Ok(Self {
+            extra_allowlist: extra_allowlist.iter().map(|item| item.to_string()).collect(),
+            sandbox_root,
+        })
+    }
+
+    pub fn sandbox_root(&self) -> &Path {
+        &self.sandbox_root
+    }
+
+    /// Applies the hardened boundary to `command`: clears the entire parent
+    /// environment, re-adds only allowlisted variables, and pins the child's
+    /// working directory inside the sandbox root. Returns the resolved child
+    /// cwd, how many parent env vars were removed, and the vars that were
+    /// kept (sorted, for stable receipt evidence).
+    pub fn apply(&self, command: &mut Command, relative_cwd: &Path) -> AppliedSandbox {
+        let child_cwd = self.sandbox_root.join(relative_cwd);
+        let extra_allowlist: Vec<&str> = self.extra_allowlist.iter().map(String::as_str).collect();
+        let parent_vars: Vec<(String, String)> = std::env::vars().collect();
+        let mut removed_count = 0usize;
+        let mut kept_vars = Vec::new();
+
+        command.env_clear();
+        for (key, value) in &parent_vars {
+            if is_allowlisted(key, &extra_allowlist) {
+                command.env(key, value);
+                kept_vars.push(key.clone());
+            } else {
+                removed_count += 1;
+            }
+        }
+        command.current_dir(&child_cwd);
+        kept_vars.sort();
+
+        AppliedSandbox {
+            child_cwd,
+            vars_removed_count: removed_count,
+            allowlisted_vars: kept_vars,
+        }
+    }
+
+    /// Removes the sandbox scratch directory and reports the outcome
+    /// honestly. Never silently swallows a cleanup failure.
+    pub fn cleanup(self) -> (SandboxCleanupStatus, Option<String>) {
+        match fs::remove_dir_all(&self.sandbox_root) {
+            Ok(()) => (SandboxCleanupStatus::Success, None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (SandboxCleanupStatus::Success, None)
+            }
+            Err(error) => (
+                SandboxCleanupStatus::Failed,
+                Some(format!("{}: {error}", self.sandbox_root.display())),
+            ),
+        }
+    }
+}
+
+/// Result of applying a [`SandboxPolicy`] to a single [`Command`].
+pub struct AppliedSandbox {
+    pub child_cwd: PathBuf,
+    pub vars_removed_count: usize,
+    pub allowlisted_vars: Vec<String>,
+}
+
+impl AppliedSandbox {
+    /// Records that `names` were explicitly injected into the child's
+    /// environment after scrubbing (e.g. a synthesized `NODE_PATH`), so the
+    /// evidence's `allowlisted_vars` honestly reflects every variable name
+    /// actually present in the child, not just the ones passed through from
+    /// the parent process.
+    pub fn record_injected_vars(&mut self, names: &[&str]) {
+        for name in names {
+            if !self.allowlisted_vars.iter().any(|item| item == name) {
+                self.allowlisted_vars.push((*name).to_string());
+            }
+        }
+        self.allowlisted_vars.sort();
+    }
+
+    /// Builds the final [`SandboxPolicyEvidence`] once cleanup has run.
+    /// `enforced` must be `false` (fail-closed) whenever any part of the
+    /// boundary — scrubbing, scratch-root isolation, or cleanup — could not
+    /// be guaranteed; callers must never construct evidence claiming
+    /// `env_scrubbed: true` when scrubbing did not actually happen.
+    pub fn into_evidence(
+        self,
+        sandbox_root: &Path,
+        cleanup_status: SandboxCleanupStatus,
+        cleanup_error: Option<String>,
+    ) -> SandboxPolicyEvidence {
+        let mut limitations = vec![
+            "Process-level sandbox only: env allowlist and scratch-directory cwd, not an OS container or seccomp boundary (Phase 21 scope).".to_string(),
+        ];
+        if cleanup_status == SandboxCleanupStatus::Failed {
+            limitations.push(format!(
+                "Sandbox scratch directory cleanup failed: {}",
+                cleanup_error.clone().unwrap_or_else(|| "unknown error".to_string())
+            ));
+        }
+        let enforced = cleanup_status != SandboxCleanupStatus::Failed;
+        SandboxPolicyEvidence {
+            schema_version: SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION.to_string(),
+            env_scrubbed: true,
+            vars_removed_count: self.vars_removed_count,
+            allowlisted_vars: self.allowlisted_vars,
+            sandbox_root: portable_path(sandbox_root),
+            cleanup_status,
+            cleanup_error,
+            enforced,
+            limitations,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPlan {
@@ -762,6 +978,233 @@ fn portable_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Adversarial: a secret env var set in the parent process must be
+    /// provably absent from the child's actual environment (not just
+    /// "trust me" evidence), and the evidence's `vars_removed_count` must
+    /// match the real number of parent vars that were dropped.
+    #[test]
+    fn secret_env_var_is_provably_absent_from_sandboxed_child_and_count_is_correct() {
+        std::env::set_var("PRAMAAN_FAKE_TOKEN", "super-secret-value-should-not-leak");
+        std::env::set_var("PRAMAAN_ANOTHER_SECRET", "also-should-not-leak");
+
+        let parent_var_count = std::env::vars().count();
+        let sandbox_parent =
+            std::env::temp_dir().join(unique_dir_name("pramaan-secret-scrub-test"));
+        let policy = SandboxPolicy::create(&sandbox_parent, "secret-test", &[])
+            .expect("create sandbox policy");
+
+        let mut command = Command::new(env_dump_program());
+        env_dump_args(&mut command);
+        let applied = policy.apply(&mut command, Path::new("."));
+        fs::create_dir_all(&applied.child_cwd).expect("create sandbox cwd");
+
+        let output = command.output().expect("run env-dumping child process");
+        let child_env = String::from_utf8_lossy(&output.stdout);
+
+        assert!(
+            !child_env.contains("PRAMAAN_FAKE_TOKEN"),
+            "secret env var leaked into sandboxed child:\n{child_env}"
+        );
+        assert!(
+            !child_env.contains("PRAMAAN_ANOTHER_SECRET"),
+            "secret env var leaked into sandboxed child:\n{child_env}"
+        );
+        assert!(
+            !child_env.contains("super-secret-value-should-not-leak"),
+            "secret value leaked into sandboxed child:\n{child_env}"
+        );
+
+        // Every var that was NOT allowlisted must count toward vars_removed_count.
+        let expected_removed = parent_var_count - applied.allowlisted_vars.len();
+        assert_eq!(
+            applied.vars_removed_count, expected_removed,
+            "vars_removed_count must equal parent_vars - allowlisted_vars"
+        );
+        assert!(
+            applied.vars_removed_count >= 2,
+            "expected at least the two injected secrets to be counted as removed, got {}",
+            applied.vars_removed_count
+        );
+        assert!(!applied.allowlisted_vars.contains(&"PRAMAAN_FAKE_TOKEN".to_string()));
+        assert!(!applied.allowlisted_vars.contains(&"PRAMAAN_ANOTHER_SECRET".to_string()));
+
+        let (cleanup_status, cleanup_error) = policy.cleanup();
+        let evidence = applied.into_evidence(&sandbox_parent, cleanup_status, cleanup_error);
+        assert!(evidence.env_scrubbed);
+        assert!(evidence.enforced);
+        assert_eq!(evidence.vars_removed_count, expected_removed);
+
+        std::env::remove_var("PRAMAAN_FAKE_TOKEN");
+        std::env::remove_var("PRAMAAN_ANOTHER_SECRET");
+    }
+
+    /// Adversarial: this is a process-level sandbox (env + cwd), not an OS
+    /// filesystem jail. A harness that ignores its assigned cwd and writes to
+    /// an absolute path outside the sandbox root is NOT blocked by the OS —
+    /// so this must be visibly, honestly recorded as a limitation rather than
+    /// silently claiming filesystem containment. This test proves both
+    /// halves: (a) a well-behaved relative write lands inside the sandbox
+    /// root, and (b) the evidence's limitations honestly disclose that the
+    /// boundary is process-level only, so a reviewer is not misled into
+    /// believing writes outside the root are prevented.
+    #[test]
+    fn escape_attempt_outside_sandbox_root_is_not_silently_claimed_as_contained() {
+        let sandbox_parent =
+            std::env::temp_dir().join(unique_dir_name("pramaan-escape-test"));
+        let policy = SandboxPolicy::create(&sandbox_parent, "escape-test", &[])
+            .expect("create sandbox policy");
+        let sandbox_root = policy.sandbox_root().to_path_buf();
+
+        let escape_target = std::env::temp_dir()
+            .join(unique_dir_name("pramaan-escape-target"))
+            .join("outside-sandbox.txt");
+        assert!(
+            !escape_target.starts_with(&sandbox_root),
+            "escape target must genuinely be outside the sandbox root for this test to be meaningful"
+        );
+        if let Some(parent) = escape_target.parent() {
+            fs::create_dir_all(parent).expect("create escape target parent");
+        }
+
+        let mut command = Command::new(write_file_program());
+        write_file_args(&mut command, &escape_target, "escaped");
+        let applied = policy.apply(&mut command, Path::new("."));
+        fs::create_dir_all(&applied.child_cwd).expect("create sandbox cwd");
+        assert!(
+            applied.child_cwd.starts_with(&sandbox_root),
+            "child cwd must be pinned inside the sandbox root"
+        );
+
+        let status = command.status().expect("run escape-attempt child process");
+        assert!(status.success(), "escape-attempt child process should run successfully");
+
+        // Process-level sandboxing does not stop an absolute-path write: this
+        // is the honest, documented limitation, not a bug being masked.
+        assert!(
+            escape_target.exists(),
+            "this sandbox is process-level (env+cwd) only; an absolute-path write outside \
+             the root is expected to succeed at the OS level, which is exactly why the \
+             evidence must disclose this limitation rather than claim filesystem containment"
+        );
+
+        let (cleanup_status, cleanup_error) = policy.cleanup();
+        let evidence = applied.into_evidence(&sandbox_root, cleanup_status, cleanup_error);
+        assert!(
+            evidence
+                .limitations
+                .iter()
+                .any(|item| item.contains("not an OS container")),
+            "evidence must honestly disclose it is not a filesystem containment boundary: {:?}",
+            evidence.limitations
+        );
+
+        let _ = fs::remove_file(&escape_target);
+        let _ = fs::remove_dir_all(escape_target.parent().unwrap());
+    }
+
+    /// Adversarial: if the sandbox scratch directory cannot be removed
+    /// (e.g. permission denied), that failure must be visibly surfaced in
+    /// the evidence (`cleanup_status: Failed`, non-empty `cleanup_error`,
+    /// `enforced: false`) — never swallowed into a fake success.
+    #[test]
+    #[cfg(unix)]
+    fn cleanup_failure_is_surfaced_not_swallowed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox_parent =
+            std::env::temp_dir().join(unique_dir_name("pramaan-cleanup-fail-test"));
+        let policy = SandboxPolicy::create(&sandbox_parent, "cleanup-fail", &[])
+            .expect("create sandbox policy");
+        let sandbox_root = policy.sandbox_root().to_path_buf();
+
+        let blocked_dir = sandbox_root.join("blocked");
+        fs::create_dir_all(&blocked_dir).expect("create nested dir");
+        fs::write(blocked_dir.join("file.txt"), b"cannot be removed").expect("write nested file");
+        // Removing directory contents requires write+execute on the parent;
+        // read-only strips that, so remove_dir_all on sandbox_root fails.
+        fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o555))
+            .expect("make nested dir read-only");
+
+        let (cleanup_status, cleanup_error) = policy.cleanup();
+
+        // Restore permissions so the outer harness/tempdir cleanup can succeed.
+        let _ = fs::set_permissions(&blocked_dir, fs::Permissions::from_mode(0o755));
+
+        if cleanup_status == SandboxCleanupStatus::Success {
+            // Running with elevated privileges (e.g. root in some CI images)
+            // can bypass the permission check entirely; the boundary this
+            // test exercises does not apply in that environment.
+            eprintln!(
+                "skipping assertions in cleanup_failure_is_surfaced_not_swallowed: \
+                 read-only directory did not block removal (likely running as root)"
+            );
+            let _ = fs::remove_dir_all(&sandbox_root);
+            return;
+        }
+
+        assert_eq!(
+            cleanup_status,
+            SandboxCleanupStatus::Failed,
+            "cleanup of a read-only nested directory must fail, not silently succeed"
+        );
+        assert!(
+            cleanup_error.is_some() && !cleanup_error.as_ref().unwrap().is_empty(),
+            "cleanup failure must carry a non-empty error message"
+        );
+
+        let applied = AppliedSandbox {
+            child_cwd: sandbox_root.clone(),
+            vars_removed_count: 0,
+            allowlisted_vars: Vec::new(),
+        };
+        let evidence = applied.into_evidence(&sandbox_root, cleanup_status, cleanup_error.clone());
+        assert!(
+            !evidence.enforced,
+            "enforced must be false when cleanup failed — never silently claim success"
+        );
+        assert_eq!(evidence.cleanup_status, SandboxCleanupStatus::Failed);
+        assert_eq!(evidence.cleanup_error, cleanup_error);
+        assert!(
+            evidence
+                .limitations
+                .iter()
+                .any(|item| item.contains("cleanup failed")),
+            "cleanup failure must appear in limitations: {:?}",
+            evidence.limitations
+        );
+
+        let _ = fs::remove_dir_all(&sandbox_root);
+    }
+
+    fn env_dump_program() -> &'static str {
+        if cfg!(windows) {
+            "cmd"
+        } else {
+            "env"
+        }
+    }
+
+    fn env_dump_args(command: &mut Command) {
+        if cfg!(windows) {
+            command.args(["/C", "set"]);
+        }
+    }
+
+    fn write_file_program() -> &'static str {
+        if cfg!(windows) { "cmd" } else { "sh" }
+    }
+
+    fn write_file_args(command: &mut Command, target: &Path, contents: &str) {
+        if cfg!(windows) {
+            command.args([
+                "/C",
+                &format!("echo {contents} > \"{}\"", target.display()),
+            ]);
+        } else {
+            command.args(["-c", &format!("printf '%s' '{contents}' > '{}'", target.display())]);
+        }
+    }
 
     #[test]
     fn clean_repo_creates_base_and_head_worktrees_then_cleans_them() {
