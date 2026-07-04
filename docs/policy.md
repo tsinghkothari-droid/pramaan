@@ -27,10 +27,26 @@ Export a starter Rego policy:
 cargo run -p pramaan-cli -- export rego --out target/pramaan/pramaan-default.rego
 ```
 
-The Rego policy mirrors the conservative shape of the Rust default policy:
-hard-fail failed, errored, timed-out, or missing required stages; warn when
-residual risk remains. It is meant for review and parity tests before teams
-wire Pramaan into OPA or Conftest.
+The Rego policy mirrors the Rust default (private-preview) policy gate for
+gate: hard-fail failed/errored/timed-out stages, missing required stages,
+skipped or not-applicable *required* stages, and exhausted stage budgets;
+warn on residual risks, not-applicable risks, skipped optional stages, and
+partial budget evidence. Its decision vocabulary matches the Rust policy
+outcome exactly (`passed | warning | failed`).
+
+Parity is enforced by tests, not by convention:
+`crates/pramaan-cli/tests/policy_parity.rs` parses the exported gate sets and
+rule shapes and requires the exported decision to match the Rust decision for
+the five Phase 32.5 fixture bundles (pass/warn/fail/waiver/security
+escalation) plus skipped/missing-stage fail-closed variants. The same file
+checks every `policy/*.json` profile fixture for exact equality with its Rust
+built-in. These are structural text checks — no OPA runtime runs in CI — so
+they prove the exported artifact encodes the same gates, not that a
+particular OPA deployment evaluates them. Run:
+
+```sh
+cargo test -p pramaan-cli --test policy_parity
+```
 
 ## Agentic Workflow Injection
 

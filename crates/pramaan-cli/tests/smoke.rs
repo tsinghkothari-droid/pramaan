@@ -499,7 +499,7 @@ fn verify_writes_receipts_and_prints_a_claim_disciplined_summary() {
     );
     assert!(fs::read_to_string(&rego_path)
         .expect("read rego")
-        .contains("package pramaan.default"));
+        .contains("package pramaan.default_policy"));
 
     let override_output = Command::new(env!("CARGO_BIN_EXE_pramaan"))
         .current_dir(&workspace)

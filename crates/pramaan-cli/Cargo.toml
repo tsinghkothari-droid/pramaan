@@ -18,3 +18,8 @@ pramaan-core = { path = "../pramaan-core" }
 pramaan-sandbox = { path = "../pramaan-sandbox" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+# Real Rego interpreter so the export parity tests evaluate the artifact
+# instead of pattern-matching its text (a parse error reached `main` once).
+regorus = "0.10"
