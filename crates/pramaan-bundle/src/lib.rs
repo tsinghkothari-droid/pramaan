@@ -12,12 +12,19 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 
+pub mod signing;
+pub use signing::{
+    key_id_for_public_key, DsseEnvelope, GeneratedKeyPair, PublicKeyFile, SigningKeyFile,
+    DSSE_PAYLOAD_TYPE,
+};
+
 pub const BUNDLE_SCHEMA_VERSION: &str = "pramaan.bundle.v1";
 pub const VSA_SCHEMA_VERSION: &str = "pramaan.vsa.v1";
 pub const MANIFEST_FILE_NAME: &str = "bundle.manifest.json";
 pub const ATTESTATIONS_DIR_NAME: &str = "attestations";
 pub const VSA_FILE_NAME: &str = "bundle.vsa.json";
 pub const IN_TOTO_FILE_NAME: &str = "bundle.in-toto.json";
+pub const DSSE_ENVELOPE_FILE_NAME: &str = "bundle.in-toto.dsse.json";
 pub const IN_TOTO_STATEMENT_TYPE: &str = "https://in-toto.io/Statement/v1";
 pub const SLSA_VSA_PREDICATE_TYPE: &str = "https://slsa.dev/verification_summary/v1";
 
@@ -37,6 +44,8 @@ pub enum BundleError {
     Schema(String),
     #[error("bundle integrity error: {0}")]
     Integrity(String),
+    #[error("bundle signing error: {0}")]
+    Signing(String),
 }
 
 pub type Result<T> = std::result::Result<T, BundleError>;
@@ -149,6 +158,14 @@ pub struct SigningMetadata {
     pub signature_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub certificate_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key_b64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +209,43 @@ impl SigningMetadata {
             ),
             signature_path: None,
             certificate_path: None,
+            algorithm: None,
+            key_id: None,
+            public_key_b64: None,
+            signed_at: None,
+        }
+    }
+
+    /// Metadata for a bundle whose in-toto statement carries a real, verifiable
+    /// native Ed25519 DSSE signature.
+    ///
+    /// This block is covered by the manifest digest (so it is tamper-evident),
+    /// which is why it stores no statement-derived value: the statement pins the
+    /// manifest digest, so a statement digest here would be self-referential.
+    /// The signature itself lives in the DSSE envelope at `envelope_path`.
+    pub fn native_ed25519_signed(
+        key_id: String,
+        public_key_b64: String,
+        envelope_path: String,
+        signed_at: String,
+    ) -> Self {
+        Self {
+            mode: "native_ed25519_offline".to_string(),
+            status: "signed".to_string(),
+            dev_mode: None,
+            signable_digest: None,
+            note: Some(
+                "Native offline Ed25519 DSSE signature over the in-toto statement. \
+                 Verify with `pramaan bundle verify-signature`. Pin the public key you trust; \
+                 a valid signature by an unknown key proves only that someone signed it."
+                    .to_string(),
+            ),
+            signature_path: Some(envelope_path),
+            certificate_path: None,
+            algorithm: Some(signing::ALGORITHM_ED25519.to_string()),
+            key_id: Some(key_id),
+            public_key_b64: Some(public_key_b64),
+            signed_at: Some(signed_at),
         }
     }
 }
@@ -620,6 +674,172 @@ pub fn verify_offline_attestations(bundle_root: &Path) -> Result<OfflineAttestat
         statement_path,
         manifest_digest: expected.manifest_digest,
         verification_result: expected.verification_result,
+    })
+}
+
+/// Result of signing a bundle's in-toto statement with a native Ed25519 key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleSignReport {
+    pub bundle_root: PathBuf,
+    pub envelope_path: PathBuf,
+    pub statement_path: PathBuf,
+    pub key_id: String,
+    pub payload_digest: Digest,
+}
+
+/// Result of verifying a bundle's native Ed25519 DSSE signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BundleSignatureReport {
+    pub bundle_root: PathBuf,
+    pub envelope_path: PathBuf,
+    pub statement_path: PathBuf,
+    pub key_id: String,
+    /// True only when the caller pinned an expected public key that matched.
+    pub key_pinned: bool,
+    pub verification_result: String,
+    pub manifest_digest: Digest,
+}
+
+/// Produce a native, offline Ed25519 DSSE signature over the bundle's in-toto
+/// statement.
+///
+/// This is Pramaan's "signed proof bundle" made real: it (re)emits the offline
+/// attestation so the statement matches the current manifest, signs the exact
+/// statement bytes into a spec-pure DSSE envelope, records verifiable signing
+/// metadata in the manifest, and self-checks the result before returning.
+pub fn sign_bundle(bundle_root: &Path, signing_key: &SigningKeyFile) -> Result<BundleSignReport> {
+    verify_bundle(bundle_root)?;
+
+    // 1. Finalize the (tamper-evident) signing metadata BEFORE emitting the
+    //    statement. The statement's VSA subject pins the manifest digest, and
+    //    the signing block is part of that digest, so it must be settled first.
+    let manifest_path = bundle_root.join(MANIFEST_FILE_NAME);
+    let mut manifest = read_manifest(&manifest_path)?;
+    let envelope_rel = format!("{ATTESTATIONS_DIR_NAME}/{DSSE_ENVELOPE_FILE_NAME}");
+    manifest.integrity.signing = Some(SigningMetadata::native_ed25519_signed(
+        signing_key.key_id.clone(),
+        signing_key.public_key_b64.clone(),
+        envelope_rel,
+        timestamp(Utc::now()),
+    ));
+    manifest.integrity.manifest_digest = manifest_digest(&manifest)?;
+    write_manifest(bundle_root, &manifest)?;
+
+    // 2. Emit the offline attestation now, so the in-toto statement pins the
+    //    digest of the manifest that already contains the signing metadata.
+    let attestation = emit_offline_attestations(bundle_root)?;
+    let statement_path = attestation.statement_path.clone();
+
+    // 3. Sign the exact on-disk statement bytes. DSSE signs an opaque byte
+    //    sequence; never re-serialize or canonicalize it.
+    let payload = fs::read(&statement_path).map_err(|source| BundleError::Io {
+        path: statement_path.clone(),
+        source,
+    })?;
+    let payload_digest = Digest::sha256(&payload);
+    let envelope = signing::sign_payload(signing_key, signing::DSSE_PAYLOAD_TYPE, &payload)?;
+    let envelope_path = bundle_root
+        .join(ATTESTATIONS_DIR_NAME)
+        .join(DSSE_ENVELOPE_FILE_NAME);
+    write_json_file(&envelope_path, &envelope)?;
+
+    // 4. A signature we cannot verify is worse than none. Self-check.
+    verify_bundle_signature(bundle_root, None)?;
+
+    Ok(BundleSignReport {
+        bundle_root: bundle_root.to_path_buf(),
+        envelope_path,
+        statement_path,
+        key_id: signing_key.key_id.clone(),
+        payload_digest,
+    })
+}
+
+/// Verify a bundle's native Ed25519 DSSE signature end-to-end.
+///
+/// The chain of custody is: strict Ed25519 signature over the DSSE PAE →
+/// signed payload is exactly the on-disk in-toto statement → that statement's
+/// VSA predicate binds to the manifest digest → the manifest hashes every
+/// receipt and artifact. Any break anywhere fails verification.
+///
+/// If `expected_public_key` is `Some`, the bundle's recorded key must match it
+/// (`key_pinned = true`). Without a pinned key, verification still checks the
+/// cryptography but can only attest that *some* key signed it.
+pub fn verify_bundle_signature(
+    bundle_root: &Path,
+    expected_public_key: Option<&PublicKeyFile>,
+) -> Result<BundleSignatureReport> {
+    // Bundle hash integrity and statement<->manifest binding first.
+    verify_bundle(bundle_root)?;
+    let attestation = verify_offline_attestations(bundle_root)?;
+
+    let manifest_path = bundle_root.join(MANIFEST_FILE_NAME);
+    let manifest = read_manifest(&manifest_path)?;
+    let signing = manifest
+        .integrity
+        .signing
+        .as_ref()
+        .ok_or_else(|| BundleError::Signing("manifest has no signing metadata".to_string()))?;
+    if signing.status != "signed" {
+        return Err(BundleError::Signing(format!(
+            "bundle signing status is {}, not signed",
+            signing.status
+        )));
+    }
+    let envelope_rel = signing
+        .signature_path
+        .as_ref()
+        .ok_or_else(|| BundleError::Signing("signing metadata has no signature_path".to_string()))?;
+    if !is_safe_relative_manifest_path(envelope_rel) {
+        return Err(BundleError::Schema(format!(
+            "{envelope_rel} must be a relative path inside the bundle"
+        )));
+    }
+    let embedded_public_key = signing
+        .public_key_b64
+        .as_ref()
+        .ok_or_else(|| BundleError::Signing("signing metadata has no public_key_b64".to_string()))?;
+
+    let envelope_path = bundle_root.join(envelope_rel);
+    let envelope: DsseEnvelope = read_json_file(&envelope_path)?;
+
+    // Cryptographic verification. keyid is an unauthenticated hint, so we verify
+    // against actual key bytes, and pin the caller's key when supplied.
+    let key_pinned = expected_public_key.is_some();
+    let verified = match expected_public_key {
+        Some(expected) => {
+            if &expected.public_key_b64 != embedded_public_key {
+                return Err(BundleError::Signing(
+                    "pinned public key does not match the key recorded in the bundle".to_string(),
+                ));
+            }
+            signing::verify_envelope_with_public_key_file(&envelope, expected)?
+        }
+        None => signing::verify_envelope_with_public_key_b64(&envelope, embedded_public_key)?,
+    };
+
+    // Bind the signed bytes to this bundle's verdict. Use the payload returned
+    // by verification (never re-parse the envelope, per DSSE guidance): it must
+    // equal the on-disk statement we already checked against the manifest.
+    let statement_on_disk =
+        fs::read(&attestation.statement_path).map_err(|source| BundleError::Io {
+            path: attestation.statement_path.clone(),
+            source,
+        })?;
+    if verified.payload != statement_on_disk {
+        return Err(BundleError::Signing(
+            "signed payload does not match the bundle's in-toto statement".to_string(),
+        ));
+    }
+
+    Ok(BundleSignatureReport {
+        bundle_root: bundle_root.to_path_buf(),
+        envelope_path,
+        statement_path: attestation.statement_path,
+        key_id: verified.key_id,
+        key_pinned,
+        verification_result: attestation.verification_result,
+        manifest_digest: attestation.manifest_digest,
     })
 }
 

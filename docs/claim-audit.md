@@ -1,6 +1,6 @@
 # Claim Audit
 
-Last updated: 2026-05-21
+Last updated: 2026-07-04
 
 Purpose: keep Pramaan's public surface as evidence-first as the product itself.
 Every important claim below is either backed by executable evidence, backed by a
@@ -60,7 +60,8 @@ risk before Alpha.
 | CLAIM-STATUS-CAP-003 | `STATUS.md` | STATUS: Bundle manifest and hash-integrity verification | executable-test | `crates/pramaan-bundle/src/lib.rs` | `cargo test -p pramaan-bundle` | pass | Do not market as external signing. |
 | CLAIM-STATUS-CAP-004 | `STATUS.md` | STATUS: Real Sigstore/cosign keyless signing | planned | `docs/attestation.md`, `TASKS.md` | Not implemented yet | pass | Keep roadmap-only. |
 | CLAIM-STATUS-CAP-004A | `STATUS.md` | STATUS: Cosign signing readiness plan | executable-test | `crates/pramaan-cli/src/main.rs`, `docs/cosign-signing.md` | `cargo test -p pramaan-cli --test smoke bundle_cosign_plan_records_readiness_without_claiming_identity_proof` | pass-with-risk | Readiness planning is not production identity proof. |
-| CLAIM-STATUS-CAP-005 | `STATUS.md` | STATUS: in-toto/SLSA-compatible statement output | planned | `docs/attestation.md`, `TASKS.md` | Not implemented yet | pass | Keep roadmap-only. |
+| CLAIM-STATUS-CAP-004B | `STATUS.md` | STATUS: Native offline Ed25519 DSSE bundle signing + verification | executable-test | `crates/pramaan-bundle/src/signing.rs`, `crates/pramaan-cli/src/main.rs`, `docs/signing.md` | `cargo test -p pramaan-bundle` and `cargo test -p pramaan-cli --test smoke native_ed25519_dsse_signing_end_to_end` | pass-with-risk | Offline key-based signing only; public language must never imply OIDC/CI identity proof, and authoritative verification requires key pinning. |
+| CLAIM-STATUS-CAP-005 | `STATUS.md` | STATUS: in-toto/SLSA-compatible statement output | executable-test | `crates/pramaan-bundle/src/lib.rs`, `crates/pramaan-bundle/src/signing.rs`, `docs/attestation.md` | `cargo test -p pramaan-cli --test smoke native_ed25519_dsse_signing_end_to_end` | pass-with-risk | Statement + signed DSSE envelope are local/offline evidence; keep Sigstore/Rekor language roadmap-only. |
 | CLAIM-STATUS-CAP-006 | `STATUS.md` | STATUS: Sandbox base/head git worktrees | executable-test | `crates/pramaan-sandbox/src/lib.rs` | `cargo test -p pramaan-sandbox` | pass | Container enforcement remains separate. |
 | CLAIM-STATUS-CAP-007 | `STATUS.md` | STATUS: Container/OCI sandbox enforcement | planned | `docs/threat-model.md`, `TASKS.md` | Not implemented yet | pass | Keep distinct from OCI identity evidence. |
 | CLAIM-STATUS-CAP-008 | `STATUS.md` | STATUS: Environment/toolchain evidence | executable-test | `crates/pramaan-sandbox/src/lib.rs` | `cargo test -p pramaan-sandbox` | pass | Keep bounded to captured fields. |
@@ -94,11 +95,11 @@ risk before Alpha.
 
 | Bucket | Count |
 | --- | ---: |
-| Total claims audited | 66 |
-| `STATUS.md` capability rows covered | 34 |
-| Executable-test claims | 46 |
+| Total claims audited | 67 |
+| `STATUS.md` capability rows covered | 35 |
+| Executable-test claims | 48 |
 | Checked-fixture/manual-proof claims | 12 |
-| Partial/planned/accepted-risk claims | 8 |
+| Partial/planned/accepted-risk claims | 7 |
 | False-or-stale claims left in public copy | 0 |
 | Public Alpha blockers | 1 |
 
