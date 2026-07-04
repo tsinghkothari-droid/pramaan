@@ -2398,3 +2398,301 @@ fn bundle_cosign_plan_records_readiness_without_claiming_identity_proof() {
         .iter()
         .any(|risk| risk.as_str().unwrap_or_default().contains("OIDC identity")));
 }
+
+#[test]
+fn native_ed25519_dsse_signing_end_to_end() {
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let out = workspace
+        .join("target")
+        .join("pramaan-signing-e2e-tests")
+        .join(format!("{}", std::process::id()));
+    if out.exists() {
+        fs::remove_dir_all(&out).expect("clean signing e2e output");
+    }
+    let bundle = out.join("bundle");
+    let keys = out.join("keys");
+    fs::create_dir_all(bundle.join("receipts")).expect("create receipt dir");
+    fs::create_dir_all(&keys).expect("create keys dir");
+
+    // A weakened-oracle bundle: the killer workflow Pramaan exists to catch.
+    let receipts = [
+        Receipt::synthetic(
+            "claim_scope",
+            StageStatus::Passed,
+            "base",
+            "head",
+            vec![],
+            vec![],
+            ReceiptSummary {
+                title: "Claim scope passed".to_string(),
+                details: "Signing fixture claim scope.".to_string(),
+            },
+            RiskRefs {
+                mitigated: vec!["R-003".to_string()],
+                residual: vec![],
+                not_applicable: vec![],
+            },
+        ),
+        Receipt::synthetic(
+            "oracle_integrity",
+            StageStatus::Failed,
+            "base",
+            "head",
+            vec![],
+            vec![],
+            ReceiptSummary {
+                title: "Oracle integrity failed".to_string(),
+                details: "A failing test was weakened.".to_string(),
+            },
+            RiskRefs {
+                mitigated: vec![],
+                residual: vec!["R-011".to_string()],
+                not_applicable: vec![],
+            },
+        ),
+    ];
+    for receipt in receipts {
+        let path = bundle
+            .join("receipts")
+            .join(format!("{}.receipt.json", receipt.stage.replace('_', "-")));
+        fs::write(
+            path,
+            serde_json::to_vec_pretty(&receipt).expect("serialize fixture receipt"),
+        )
+        .expect("write fixture receipt");
+    }
+    let manifest = build_manifest(
+        &bundle,
+        BundleBuildOptions::synthetic("base".to_string(), "head".to_string()),
+    )
+    .expect("build fixture manifest");
+    write_manifest(&bundle, &manifest).expect("write fixture manifest");
+
+    let pramaan = |args: &[&str]| -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_pramaan"))
+            .current_dir(&workspace)
+            .args(args)
+            .output()
+            .expect("run pramaan")
+    };
+    let bundle_s = bundle.to_str().expect("utf-8 bundle path");
+    let priv_json = keys.join("k.json");
+    let pub_json = keys.join("k.pub.json");
+    let pub_pem = keys.join("k.pub.pem");
+    let priv_json_s = priv_json.to_str().unwrap();
+    let pub_json_s = pub_json.to_str().unwrap();
+    let pub_pem_s = pub_pem.to_str().unwrap();
+
+    // key generate
+    let gen = pramaan(&[
+        "key",
+        "generate",
+        "--out-dir",
+        keys.to_str().unwrap(),
+        "--name",
+        "k",
+    ]);
+    assert!(
+        gen.status.success(),
+        "key generate failed\n{}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+    assert!(priv_json.exists() && pub_json.exists() && pub_pem.exists());
+    assert!(String::from_utf8_lossy(&gen.stdout).contains("key_id: sha256:"));
+
+    // sign
+    let sign = pramaan(&["bundle", "sign", bundle_s, "--key", priv_json_s]);
+    assert!(
+        sign.status.success(),
+        "sign failed\n{}",
+        String::from_utf8_lossy(&sign.stderr)
+    );
+    assert!(bundle
+        .join("attestations")
+        .join("bundle.in-toto.dsse.json")
+        .exists());
+    // Manifest advertises the signature.
+    let signed_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(bundle.join("bundle.manifest.json")).expect("read signed manifest"),
+    )
+    .expect("signed manifest json");
+    assert_eq!(signed_manifest["integrity"]["signing"]["status"], "signed");
+    assert_eq!(
+        signed_manifest["integrity"]["signing"]["mode"],
+        "native_ed25519_offline"
+    );
+
+    // This fixture is a weakened-oracle (failing) bundle, so an authoritative
+    // result needs --allow-nonpassing on top of key pinning.
+    // Pinned + allow-nonpassing (JSON key) -> authoritative, PINNED.
+    let pinned = pramaan(&[
+        "bundle",
+        "verify-signature",
+        bundle_s,
+        "--public-key",
+        pub_json_s,
+        "--allow-nonpassing",
+    ]);
+    assert!(
+        pinned.status.success(),
+        "pinned verify failed\n{}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+    assert!(String::from_utf8_lossy(&pinned.stdout).contains("PINNED"));
+    // The word "VERIFIED" as a headline appears only on the authoritative path.
+    assert!(String::from_utf8_lossy(&pinned.stdout).contains("VERIFIED"));
+
+    // Pinned via SPKI PEM public key -> also works (cosign-shaped key).
+    let pinned_pem = pramaan(&[
+        "bundle",
+        "verify-signature",
+        bundle_s,
+        "--public-key",
+        pub_pem_s,
+        "--allow-nonpassing",
+    ]);
+    assert!(
+        pinned_pem.status.success(),
+        "pinned PEM verify failed\n{}",
+        String::from_utf8_lossy(&pinned_pem.stderr)
+    );
+
+    // F1: unpinned is NOT authoritative by default -> must exit non-zero.
+    let unpinned_default = pramaan(&["bundle", "verify-signature", bundle_s, "--allow-nonpassing"]);
+    assert!(
+        !unpinned_default.status.success(),
+        "SECURITY: unpinned signature must not be an authoritative (exit 0) result"
+    );
+
+    // Opting in explicitly -> self-asserted, non-fatal.
+    let self_asserted = pramaan(&[
+        "bundle",
+        "verify-signature",
+        bundle_s,
+        "--allow-unpinned",
+        "--allow-nonpassing",
+    ]);
+    assert!(self_asserted.status.success(), "self-asserted verify failed");
+    assert!(String::from_utf8_lossy(&self_asserted.stdout).contains("SELF-ASSERTED"));
+
+    // F2: a signed non-PASSED bundle must not exit 0 without --allow-nonpassing.
+    let json_out = pramaan(&[
+        "bundle",
+        "verify-signature",
+        bundle_s,
+        "--public-key",
+        pub_json_s,
+        "--allow-nonpassing",
+        "--json",
+    ]);
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("verify-signature json");
+    if report["verification_result"] != "PASSED" {
+        let nonpassing = pramaan(&[
+            "bundle",
+            "verify-signature",
+            bundle_s,
+            "--public-key",
+            pub_json_s,
+        ]);
+        assert!(
+            !nonpassing.status.success(),
+            "SECURITY: signed non-PASSED bundle must not be greenlit without --allow-nonpassing"
+        );
+    }
+
+    // Attacker pins their own key -> must be rejected (key confusion defeated).
+    let attacker_keys = out.join("attacker");
+    fs::create_dir_all(&attacker_keys).expect("attacker keys dir");
+    let agen = pramaan(&[
+        "key",
+        "generate",
+        "--out-dir",
+        attacker_keys.to_str().unwrap(),
+        "--name",
+        "evil",
+    ]);
+    assert!(agen.status.success());
+    let attacker_pub = attacker_keys.join("evil.pub.json");
+    let attacker = pramaan(&[
+        "bundle",
+        "verify-signature",
+        bundle_s,
+        "--public-key",
+        attacker_pub.to_str().unwrap(),
+    ]);
+    assert!(
+        !attacker.status.success(),
+        "SECURITY: attacker key must not verify"
+    );
+
+    // Tampering the signed in-toto statement must break verification. Flip the
+    // recorded verdict — the classic "make a failing bundle look passing" attack.
+    let statement_path = bundle.join("attestations").join("bundle.in-toto.json");
+    let mut statement: serde_json::Value =
+        serde_json::from_slice(&fs::read(&statement_path).expect("read statement"))
+            .expect("statement json");
+    let current = statement["predicate"]["verification_result"]
+        .as_str()
+        .expect("verification_result present")
+        .to_string();
+    let flipped = if current == "PASSED" { "FAILED" } else { "PASSED" };
+    statement["predicate"]["verification_result"] = serde_json::Value::String(flipped.to_string());
+    fs::write(
+        &statement_path,
+        serde_json::to_vec_pretty(&statement).expect("serialize tampered statement"),
+    )
+    .expect("write tampered statement");
+    let after_tamper = pramaan(&["bundle", "verify-signature", bundle_s, "--public-key", pub_json_s]);
+    assert!(
+        !after_tamper.status.success(),
+        "SECURITY: tampered statement must not verify"
+    );
+
+    // An unsigned bundle must not report a verified signature.
+    let unsigned = out.join("unsigned");
+    fs::create_dir_all(unsigned.join("receipts")).expect("unsigned receipts dir");
+    let receipt = Receipt::synthetic(
+        "claim_scope",
+        StageStatus::Passed,
+        "base",
+        "head",
+        vec![],
+        vec![],
+        ReceiptSummary {
+            title: "Claim scope".to_string(),
+            details: "Unsigned fixture.".to_string(),
+        },
+        RiskRefs {
+            mitigated: vec!["R-003".to_string()],
+            residual: vec![],
+            not_applicable: vec![],
+        },
+    );
+    fs::write(
+        unsigned.join("receipts").join("claim-scope.receipt.json"),
+        serde_json::to_vec_pretty(&receipt).expect("serialize receipt"),
+    )
+    .expect("write unsigned receipt");
+    let unsigned_manifest = build_manifest(
+        &unsigned,
+        BundleBuildOptions::synthetic("base".to_string(), "head".to_string()),
+    )
+    .expect("build unsigned manifest");
+    write_manifest(&unsigned, &unsigned_manifest).expect("write unsigned manifest");
+    let unsigned_verify = pramaan(&[
+        "bundle",
+        "verify-signature",
+        unsigned.to_str().unwrap(),
+    ]);
+    assert!(
+        !unsigned_verify.status.success(),
+        "SECURITY: unsigned bundle must not verify as signed"
+    );
+
+    fs::remove_dir_all(&out).ok();
+}
