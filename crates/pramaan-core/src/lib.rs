@@ -1,4 +1,5 @@
 use chrono::{DateTime, SecondsFormat, Utc};
+use pramaan_sandbox::SandboxPolicyEvidence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -911,6 +912,11 @@ pub struct FuzzRunEvidence {
     pub head_discovery: FuzzDiscovery,
     pub divergences: Vec<FuzzDivergence>,
     pub limitations: Vec<String>,
+    /// Process-level sandbox boundary applied to the generated harness child
+    /// process (env scrub, scratch-root cwd, cleanup). `None` only when no
+    /// child process was spawned at all (no tool-backed adapter available).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_policy: Option<SandboxPolicyEvidence>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -5140,6 +5146,7 @@ jobs:
                 rationale: "claim scoped".to_string(),
             }],
             limitations: vec![],
+            sandbox_policy: None,
         };
 
         let value = serde_json::to_value(evidence).expect("fuzz evidence serializes");

@@ -489,6 +489,7 @@ name = "pramaan-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "pramaan-sandbox",
  "serde",
  "serde_json",
  "thiserror",

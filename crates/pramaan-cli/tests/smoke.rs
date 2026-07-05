@@ -1981,6 +1981,7 @@ fn probe_execute_keeps_only_sandbox_executed_candidates() {
 
     let execute_output = Command::new(env!("CARGO_BIN_EXE_pramaan"))
         .current_dir(&workspace)
+        .env("PRAMAAN_PROBE_FAKE_SECRET", "probe-secret-should-not-leak")
         .args([
             "probe",
             "execute",
@@ -2057,6 +2058,106 @@ fn probe_execute_keeps_only_sandbox_executed_candidates() {
         .any(|artifact| {
             artifact["name"] == "ai_probe_execution_json" && artifact["digest"].as_str().is_some()
         }));
+
+    // Adversarial: a secret set in this test process's environment (the
+    // parent of the real `pramaan probe execute` CLI invocation above) must
+    // be provably absent from the sandboxed probe child processes, and the
+    // receipt must surface the sandbox boundary honestly without requiring a
+    // reviewer to open the raw execution report.
+    assert!(
+        receipt["metadata"]["sandbox_runs_count"]
+            .as_str()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+            >= 1,
+        "receipt metadata must report at least one spawned probe sandbox run: {:?}",
+        receipt["metadata"]
+    );
+    assert_eq!(
+        receipt["metadata"]["sandbox_cleanup_failed_count"], "0",
+        "no probe sandbox cleanup should fail in this fixture run"
+    );
+
+    let execution_report: serde_json::Value = serde_json::from_slice(
+        &fs::read(out.join("probes").join("executed").join("ai-probe-execution.json"))
+            .expect("read probe execution report"),
+    )
+    .expect("probe execution report json");
+    assert!(execution_report["sandbox_root"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    let executions = execution_report["executions"]
+        .as_array()
+        .expect("executions array");
+    let spawned_executions = executions
+        .iter()
+        .filter(|execution| execution["sandbox_status"] != "rejected_static");
+    let mut checked_any = false;
+    for execution in spawned_executions {
+        checked_any = true;
+        let policy = &execution["sandbox_policy"];
+        assert!(
+            !policy.is_null(),
+            "spawned probe execution must carry sandbox_policy evidence: {execution}"
+        );
+        assert_eq!(
+            policy["schema_version"], "pramaan.sandbox_policy_evidence.v1",
+            "unexpected sandbox_policy schema_version: {execution}"
+        );
+        assert_eq!(
+            policy["env_scrubbed"], true,
+            "spawned probe command must run with a scrubbed environment: {execution}"
+        );
+        assert!(
+            policy["vars_removed_count"].as_u64().unwrap_or(0) > 0,
+            "expected at least one parent env var (including the injected fake secret) to be removed: {execution}"
+        );
+        assert_eq!(
+            policy["cleanup_status"], "success",
+            "probe sandbox cleanup should succeed in this fixture run: {execution}"
+        );
+        assert_eq!(policy["enforced"], true, "sandbox boundary must be enforced: {execution}");
+        let allowlisted = policy["allowlisted_vars"]
+            .as_array()
+            .expect("allowlisted_vars array");
+        assert!(
+            !allowlisted
+                .iter()
+                .any(|value| value.as_str() == Some("PRAMAAN_PROBE_FAKE_SECRET")),
+            "fake secret env var must not be in the sandboxed probe's allowlisted vars: {execution}"
+        );
+    }
+    assert!(
+        checked_any,
+        "expected at least one non-statically-rejected probe execution to inspect"
+    );
+
+    // Statically rejected probes never spawned a command, so their evidence
+    // must honestly record that NO boundary was applied — never enforced=true.
+    let mut checked_rejected = false;
+    for execution in executions
+        .iter()
+        .filter(|execution| execution["sandbox_status"] == "rejected_static")
+    {
+        checked_rejected = true;
+        let policy = &execution["sandbox_policy"];
+        assert!(
+            !policy.is_null(),
+            "statically rejected probe must carry honest sandbox_policy evidence: {execution}"
+        );
+        assert_eq!(
+            policy["enforced"], false,
+            "no command spawned means no boundary applied; enforced must be false: {execution}"
+        );
+        assert_eq!(
+            policy["env_scrubbed"], false,
+            "no command spawned means no environment was scrubbed: {execution}"
+        );
+    }
+    assert!(
+        checked_rejected,
+        "expected at least one statically-rejected probe execution to inspect"
+    );
 }
 
 #[test]
@@ -2695,4 +2796,201 @@ fn native_ed25519_dsse_signing_end_to_end() {
     );
 
     fs::remove_dir_all(&out).ok();
+}
+
+/// Adversarial mutation test (reviewer finding): the checker scripts must
+/// REJECT sandbox-policy evidence that claims `enforced: true` while
+/// `env_scrubbed` is false — the exact lying shape that would let a spawn
+/// site fake an enforced boundary. Proves the cross-field rule bites (nonzero
+/// exit), and that the honest shape still passes (zero exit).
+#[test]
+fn checkers_reject_enforced_true_without_scrubbed_env() {
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipping checkers_reject_enforced_true_without_scrubbed_env: node unavailable");
+        return;
+    }
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|path| path.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let out = workspace
+        .join("target")
+        .join("pramaan-checker-mutation-tests")
+        .join(format!("{}", std::process::id()));
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&out).expect("create checker mutation test dir");
+
+    let policy = |enforced: bool, env_scrubbed: bool| {
+        json!({
+            "schema_version": "pramaan.sandbox_policy_evidence.v1",
+            "env_scrubbed": env_scrubbed,
+            "vars_removed_count": if env_scrubbed { 3 } else { 0 },
+            "allowlisted_vars": ["HOME", "PATH"],
+            "sandbox_root": "target/sandbox/test",
+            "cleanup_status": "success",
+            "enforced": enforced,
+            "limitations": ["Process-level sandbox only; not an OS container."]
+        })
+    };
+
+    // --- fuzz checker ---
+    let fuzz_evidence = |sandbox_policy: serde_json::Value| {
+        json!({
+            "schema_version": "pramaan.differential_fuzz.v1",
+            "adapter": "hypothesis",
+            "adapter_availability": {
+                "tool_backed": false,
+                "reason": "harness execution failed in fixture",
+                "execution_status": "failed"
+            },
+            "generated_input_count": 1,
+            "deterministic_input_count": 1,
+            "tool_generated_case_count": 0,
+            "corpus_hash": "sha256:fixture",
+            "limitations": ["fixture"],
+            "sandbox_policy": sandbox_policy
+        })
+    };
+    let lying_fuzz = out.join("lying-fuzz.json");
+    fs::write(
+        &lying_fuzz,
+        serde_json::to_vec_pretty(&fuzz_evidence(policy(true, false))).unwrap(),
+    )
+    .expect("write lying fuzz evidence");
+    let status = Command::new("node")
+        .current_dir(&workspace)
+        .args(["scripts/check-fuzz-harness-evidence.mjs"])
+        .arg(&lying_fuzz)
+        .output()
+        .expect("run fuzz checker on lying evidence");
+    assert!(
+        !status.status.success(),
+        "fuzz checker must reject enforced=true with env_scrubbed=false:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let honest_fuzz = out.join("honest-fuzz.json");
+    fs::write(
+        &honest_fuzz,
+        serde_json::to_vec_pretty(&fuzz_evidence(policy(true, true))).unwrap(),
+    )
+    .expect("write honest fuzz evidence");
+    let status = Command::new("node")
+        .current_dir(&workspace)
+        .args(["scripts/check-fuzz-harness-evidence.mjs"])
+        .arg(&honest_fuzz)
+        .output()
+        .expect("run fuzz checker on honest evidence");
+    assert!(
+        status.status.success(),
+        "fuzz checker must accept the honest shape:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // --- probe checker ---
+    let empty_plan = out.join("plan.json");
+    fs::write(
+        &empty_plan,
+        serde_json::to_vec_pretty(&json!({
+            "schema_version": "pramaan.probe.v1",
+            "generator_version": "test",
+            "source_bundle": "fixture",
+            "generated_at": "2026-07-05T00:00:00Z",
+            "provider": {
+                "name": "fixture", "mode": "test", "model": null,
+                "prompt_hash": format!("sha256:{}", "1".repeat(64)),
+                "trusted_for_decision": false
+            },
+            "probes": [],
+            "accepted_count": 0, "rejected_count": 0, "pending_count": 0,
+            "limitations": ["fixture"]
+        }))
+        .unwrap(),
+    )
+    .expect("write empty probe plan");
+
+    let probe_report = |sandbox_policy: serde_json::Value, sandbox_status: &str| {
+        json!({
+            "schema_version": "pramaan.probe.v1",
+            "generated_at": "2026-07-05T00:00:00Z",
+            "timeout_ms": 1000,
+            "sandbox_root": "target/sandbox",
+            "accepted_count": 0, "rejected_count": 0, "pending_count": 0,
+            "executions": [{
+                "probe_id": "probe-001-r-014",
+                "language": "python",
+                "command": ["python", "test_probe.py"],
+                "sandbox_status": sandbox_status,
+                "decision": "rejected",
+                "execution_result": "fixture",
+                "rejection_reason": "fixture",
+                "stdout_digest": null, "stderr_digest": null,
+                "materialized_path": null,
+                "duration_ms": 1,
+                "sandbox_policy": sandbox_policy
+            }]
+        })
+    };
+    let lying_report = out.join("lying-report.json");
+    fs::write(
+        &lying_report,
+        serde_json::to_vec_pretty(&probe_report(policy(true, false), "executed_failed")).unwrap(),
+    )
+    .expect("write lying probe report");
+    let status = Command::new("node")
+        .current_dir(&workspace)
+        .args(["scripts/check-ai-probe-execution.mjs"])
+        .arg(&empty_plan)
+        .arg(&lying_report)
+        .output()
+        .expect("run probe checker on lying report");
+    assert!(
+        !status.status.success(),
+        "probe checker must reject enforced=true with env_scrubbed=false:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // A statically rejected record claiming enforced=true (no spawn, no
+    // boundary) must also be rejected — this was the exact reviewer finding.
+    let lying_rejected = out.join("lying-rejected-report.json");
+    fs::write(
+        &lying_rejected,
+        serde_json::to_vec_pretty(&probe_report(policy(true, false), "rejected_static")).unwrap(),
+    )
+    .expect("write lying rejected-static report");
+    let status = Command::new("node")
+        .current_dir(&workspace)
+        .args(["scripts/check-ai-probe-execution.mjs"])
+        .arg(&empty_plan)
+        .arg(&lying_rejected)
+        .output()
+        .expect("run probe checker on lying rejected-static report");
+    assert!(
+        !status.status.success(),
+        "probe checker must reject a statically-rejected record claiming enforced=true:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // Honest rejected-static shape (enforced=false, nothing spawned) passes.
+    let honest_rejected = out.join("honest-rejected-report.json");
+    fs::write(
+        &honest_rejected,
+        serde_json::to_vec_pretty(&probe_report(policy(false, false), "rejected_static")).unwrap(),
+    )
+    .expect("write honest rejected-static report");
+    let status = Command::new("node")
+        .current_dir(&workspace)
+        .args(["scripts/check-ai-probe-execution.mjs"])
+        .arg(&empty_plan)
+        .arg(&honest_rejected)
+        .output()
+        .expect("run probe checker on honest rejected-static report");
+    assert!(
+        status.status.success(),
+        "probe checker must accept the honest rejected-static shape:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&out);
 }

@@ -12,6 +12,7 @@ use pramaan_core::{
     PureFunctionCandidate, Receipt, ReceiptSummary, StageStatus, ToolIdentity,
     UnsafeFunctionCandidate, RECEIPT_SCHEMA_VERSION,
 };
+use pramaan_sandbox::{SandboxPolicy, SandboxPolicyEvidence};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -85,6 +86,8 @@ pub fn run_fuzz(
     let adapter = adapter_availability.selected_mode;
     let not_applicable =
         base_discovery.safe_functions.is_empty() || head_discovery.safe_functions.is_empty();
+    let tool_generated_case_count = tool_run.as_ref().map(|run| run.generated_cases).unwrap_or(0);
+    let sandbox_policy = tool_run.map(|run| run.sandbox_policy);
     let evidence = FuzzRunEvidence {
         schema_version: "pramaan.differential_fuzz.v1".to_string(),
         adapter,
@@ -92,7 +95,7 @@ pub fn run_fuzz(
         seed,
         generated_input_count: corpus.len(),
         deterministic_input_count: corpus.len(),
-        tool_generated_case_count: tool_run.as_ref().map(|run| run.generated_cases).unwrap_or(0),
+        tool_generated_case_count,
         corpus_hash: corpus_hash.clone(),
         replay_path: portable_path(&replay_path),
         example_database_path: Some(portable_path(&out.join("hypothesis-example-db-or-fast-check-path.txt"))),
@@ -104,6 +107,7 @@ pub fn run_fuzz(
             "Pure-function discovery is intentionally conservative; functions with side effects, calls, imports, async/yield, or complex bodies are marked not applicable.".to_string(),
             "When Hypothesis or fast-check project wiring is unavailable or not yet safely generated, Pramaan emits deterministic differential evidence with the same seed/replay/corpus receipt fields and labels it non-tool-backed.".to_string(),
         ],
+        sandbox_policy,
     };
 
     let evidence_path = out.join("differential-fuzz.json");
@@ -231,7 +235,7 @@ fn fuzz_receipt(
                 _ => "Differential fuzz completed".to_string(),
             },
             details: format!(
-                "Adapter={}, seed={}, deterministic_inputs={}, tool_generated_cases={}, tool_status={}, corpus_hash={}, divergences={}, unexpected={}, needs_review={}.",
+                "Adapter={}, seed={}, deterministic_inputs={}, tool_generated_cases={}, tool_status={}, corpus_hash={}, divergences={}, unexpected={}, needs_review={}. {}",
                 evidence.adapter.as_str(),
                 evidence.seed,
                 evidence.deterministic_input_count,
@@ -240,7 +244,8 @@ fn fuzz_receipt(
                 evidence.corpus_hash,
                 evidence.divergences.len(),
                 unexpected,
-                needs_review
+                needs_review,
+                sandbox_policy_summary(evidence.sandbox_policy.as_ref()),
             ),
         },
         limitations: evidence.limitations.clone(),
@@ -315,7 +320,66 @@ fn fuzz_receipt(
                 "duration_ms".to_string(),
                 timer.elapsed().as_millis().to_string(),
             ),
+            (
+                "sandbox_env_scrubbed".to_string(),
+                evidence
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|policy| policy.env_scrubbed.to_string())
+                    .unwrap_or_else(|| "not_attempted".to_string()),
+            ),
+            (
+                "sandbox_vars_removed_count".to_string(),
+                evidence
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|policy| policy.vars_removed_count.to_string())
+                    .unwrap_or_else(|| "0".to_string()),
+            ),
+            (
+                "sandbox_root".to_string(),
+                evidence
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|policy| policy.sandbox_root.clone())
+                    .unwrap_or_else(|| "not_attempted".to_string()),
+            ),
+            (
+                "sandbox_cleanup_status".to_string(),
+                evidence
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|policy| policy.cleanup_status.as_str().to_string())
+                    .unwrap_or_else(|| "not_attempted".to_string()),
+            ),
+            (
+                "sandbox_enforced".to_string(),
+                evidence
+                    .sandbox_policy
+                    .as_ref()
+                    .map(|policy| policy.enforced.to_string())
+                    .unwrap_or_else(|| "not_applicable".to_string()),
+            ),
         ]),
+    }
+}
+
+/// One-line human-readable summary of the sandbox-policy evidence for a fuzz
+/// run's receipt `summary.details`, so a reviewer sees the boundary that was
+/// applied to any spawned harness child process without opening the raw
+/// `differential-fuzz.json` artifact. `None` means no child process was
+/// spawned at all (no tool-backed adapter ran).
+fn sandbox_policy_summary(policy: Option<&SandboxPolicyEvidence>) -> String {
+    match policy {
+        Some(policy) => format!(
+            "sandbox_policy: env_scrubbed={}, vars_removed={}, sandbox_root={}, cleanup={}, enforced={}.",
+            policy.env_scrubbed,
+            policy.vars_removed_count,
+            policy.sandbox_root,
+            policy.cleanup_status.as_str(),
+            policy.enforced
+        ),
+        None => "sandbox_policy: not_attempted (no harness child process was spawned).".to_string(),
     }
 }
 
@@ -943,6 +1007,70 @@ struct ToolHarnessRun {
     execution_status: String,
     timeout_ms: u64,
     divergences: Vec<FuzzDivergence>,
+    sandbox_policy: SandboxPolicyEvidence,
+}
+
+/// Creates the per-run sandbox scratch root and env-scrub policy shared by
+/// every generated-harness child process, applies it to `command`, runs it
+/// with the timeout, then tears the scratch root down and returns honest
+/// sandbox-policy evidence alongside the harness output. Fail-closed: if the
+/// scratch root cannot even be created, the command is not spawned and the
+/// evidence records `enforced: false` rather than a fake `env_scrubbed: true`.
+fn run_harness_sandboxed(
+    out: &Path,
+    run_label: &str,
+    extra_allowlist: &[&str],
+    mut command: Command,
+    env_overrides: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<(HarnessOutput, SandboxPolicyEvidence)> {
+    let sandbox_parent = out.join("sandbox");
+    fs::create_dir_all(&sandbox_parent)
+        .with_context(|| format!("creating {}", sandbox_parent.display()))?;
+
+    let policy = match SandboxPolicy::create(&sandbox_parent, run_label, extra_allowlist) {
+        Ok(policy) => policy,
+        Err(error) => {
+            let attempted_root = portable_path(&sandbox_parent.join(run_label));
+            let evidence = SandboxPolicyEvidence::unenforced(
+                &attempted_root,
+                format!("failed to create sandbox scratch root: {error}"),
+            );
+            return Ok((
+                HarnessOutput {
+                    status_success: false,
+                    timed_out: false,
+                    exit_code: None,
+                    stdout: Vec::new(),
+                    stderr: format!("sandbox_setup_error:{error}").into_bytes(),
+                },
+                evidence,
+            ));
+        }
+    };
+
+    // `apply` runs `env_clear` + the allowlist internally; env overrides must
+    // be set afterward so they are not wiped by that clear.
+    let mut applied = policy.apply(&mut command, Path::new("."));
+    for (key, value) in env_overrides {
+        command.env(key, value);
+    }
+    applied.record_injected_vars(
+        &env_overrides
+            .iter()
+            .map(|(key, _)| *key)
+            .collect::<Vec<_>>(),
+    );
+    fs::create_dir_all(&applied.child_cwd)
+        .with_context(|| format!("creating sandbox cwd {}", applied.child_cwd.display()))?;
+
+    let output = run_with_timeout(&mut command, timeout)?;
+
+    let sandbox_root = policy.sandbox_root().to_path_buf();
+    let (cleanup_status, cleanup_error) = policy.cleanup();
+    let evidence = applied.into_evidence(&sandbox_root, cleanup_status, cleanup_error);
+
+    Ok((output, evidence))
 }
 
 fn run_tool_backed_harness_if_available(
@@ -995,8 +1123,11 @@ fn run_hypothesis_harness(
     )
     .with_context(|| format!("writing {}", harness_path.display()))?;
 
-    let output = run_with_timeout(Command::new("python").arg(&harness_path), TIMEOUT)
-        .context("running Hypothesis harness")?;
+    let mut command = Command::new("python");
+    command.arg(&harness_path);
+    let (output, sandbox_policy) =
+        run_harness_sandboxed(out, "hypothesis", &[], command, &[], TIMEOUT)
+            .context("running Hypothesis harness")?;
 
     let value = read_or_write_harness_output(&output_path, "hypothesis", "unknown", seed, &output)?;
     let tool_version = value["tool_version"]
@@ -1028,6 +1159,7 @@ fn run_hypothesis_harness(
         execution_status,
         timeout_ms: TIMEOUT.as_millis() as u64,
         divergences,
+        sandbox_policy,
     })
 }
 
@@ -1057,8 +1189,20 @@ fn run_fast_check_harness(
     )
     .with_context(|| format!("writing {}", harness_path.display()))?;
 
-    let output = run_with_timeout(
-        Command::new("node").current_dir(repo).arg(&harness_path),
+    // The child cwd moves into the sandbox scratch root, so `node` cannot
+    // resolve `fast-check` via the normal upward node_modules walk. NODE_PATH
+    // is the standard Node mechanism for extra module-resolution directories;
+    // pointing it at the repo's node_modules keeps the harness runnable
+    // without handing the child the repo as a working directory.
+    let node_path = portable_path(&repo.join("node_modules"));
+    let mut command = Command::new("node");
+    command.arg(&harness_path);
+    let (output, sandbox_policy) = run_harness_sandboxed(
+        out,
+        "fast-check",
+        &[],
+        command,
+        &[("NODE_PATH", node_path.as_str())],
         TIMEOUT,
     )
     .context("running fast-check harness")?;
@@ -1093,6 +1237,7 @@ fn run_fast_check_harness(
         execution_status,
         timeout_ms: TIMEOUT.as_millis() as u64,
         divergences,
+        sandbox_policy,
     })
 }
 
@@ -1633,5 +1778,113 @@ mod tests {
         assert!(!source.contains("Function("));
         assert!(source.contains("function evalExpr"));
         assert!(source.contains("unknown identifier"));
+    }
+
+    /// Adversarial: `run_harness_sandboxed` is the actual call site used by
+    /// both the Hypothesis and fast-check harness runners. A secret set in
+    /// this test process must be provably absent from the real child process
+    /// it spawns, the scratch root must be cleaned up afterward, and the
+    /// returned evidence must honestly report both facts — not just the
+    /// underlying `SandboxPolicy` primitive in isolation.
+    #[test]
+    fn run_harness_sandboxed_scrubs_secrets_and_cleans_up_after_the_real_call_site() {
+        std::env::set_var("PRAMAAN_FUZZ_FAKE_SECRET", "leak-me-not");
+
+        let out = std::env::temp_dir().join(format!(
+            "pramaan-fuzz-sandbox-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        fs::create_dir_all(&out).expect("create fuzz stage out dir");
+
+        let mut command = Command::new(if cfg!(windows) { "cmd" } else { "env" });
+        if cfg!(windows) {
+            command.args(["/C", "set"]);
+        }
+        let (output, evidence) =
+            run_harness_sandboxed(&out, "test-harness", &[], command, &[], Duration::from_secs(5))
+                .expect("run_harness_sandboxed should not error for a simple command");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !stdout.contains("PRAMAAN_FUZZ_FAKE_SECRET"),
+            "secret leaked into the sandboxed harness child spawned by run_harness_sandboxed:\n{stdout}"
+        );
+        assert!(evidence.env_scrubbed);
+        assert!(evidence.enforced);
+        assert!(evidence.vars_removed_count > 0);
+
+        // The scratch root created under `out/sandbox` must be gone after
+        // run_harness_sandboxed returns (post-run cleanup, not left behind).
+        let sandbox_parent = out.join("sandbox");
+        let remaining = fs::read_dir(&sandbox_parent)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining, 0,
+            "sandbox scratch root(s) under {} were not cleaned up after the run",
+            sandbox_parent.display()
+        );
+
+        std::env::remove_var("PRAMAAN_FUZZ_FAKE_SECRET");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    /// Adversarial: if the sandbox parent directory cannot be created at all
+    /// (fail-closed setup failure), `run_harness_sandboxed` must not spawn the
+    /// command and must not fabricate `env_scrubbed: true` evidence.
+    #[test]
+    #[cfg(unix)]
+    fn run_harness_sandboxed_fails_closed_when_scratch_root_cannot_be_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { geteuid() } == 0 {
+            eprintln!(
+                "skipping run_harness_sandboxed_fails_closed_when_scratch_root_cannot_be_created: running as root"
+            );
+            return;
+        }
+
+        let out = std::env::temp_dir().join(format!(
+            "pramaan-fuzz-sandbox-fail-test-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ));
+        let sandbox_parent = out.join("sandbox");
+        fs::create_dir_all(&sandbox_parent).expect("pre-create sandbox parent dir");
+        fs::set_permissions(&sandbox_parent, fs::Permissions::from_mode(0o555)).expect(
+            "make sandbox parent dir read-only so a fresh nested scratch root cannot be created under it",
+        );
+
+        let command = Command::new("env");
+        let (output, evidence) =
+            run_harness_sandboxed(&out, "fail-test", &[], command, &[], Duration::from_secs(5))
+                .expect("run_harness_sandboxed itself should not error, evidence should be honest");
+
+        let _ = fs::set_permissions(&sandbox_parent, fs::Permissions::from_mode(0o755));
+
+        assert!(!evidence.env_scrubbed, "must not claim env_scrubbed when sandbox setup failed");
+        assert!(!evidence.enforced, "must not claim enforced when sandbox setup failed");
+        assert!(!output.status_success, "command must not have been spawned");
+        assert!(
+            evidence.limitations.iter().any(|item| item.contains("could not be enforced")),
+            "failure must be visibly recorded in limitations: {:?}",
+            evidence.limitations
+        );
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[cfg(unix)]
+    extern "C" {
+        #[link_name = "geteuid"]
+        fn geteuid() -> u32;
+    }
+
+    fn unique_suffix() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default()
     }
 }

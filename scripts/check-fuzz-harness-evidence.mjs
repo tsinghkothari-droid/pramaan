@@ -64,6 +64,54 @@ if (!evidence.adapter_availability) {
   }
 }
 
+if (evidence.adapter_availability && evidence.adapter_availability.execution_status &&
+    evidence.adapter_availability.execution_status !== "not_attempted") {
+  // A harness child process was actually spawned (passed, failed, or timed
+  // out) — sandbox-policy evidence must be present and honest, never silently
+  // missing and never claiming a boundary that was not enforced.
+  const policy = evidence.sandbox_policy;
+  if (!policy) {
+    fail("a harness child process ran but sandbox_policy evidence is missing");
+  } else {
+    if (policy.schema_version !== "pramaan.sandbox_policy_evidence.v1") {
+      fail("sandbox_policy.schema_version is missing or unexpected");
+    }
+    if (typeof policy.env_scrubbed !== "boolean") {
+      fail("sandbox_policy.env_scrubbed must be boolean");
+    }
+    if (typeof policy.vars_removed_count !== "number" || policy.vars_removed_count < 0) {
+      fail("sandbox_policy.vars_removed_count must be a non-negative number");
+    }
+    if (typeof policy.sandbox_root !== "string" || policy.sandbox_root.trim() === "") {
+      fail("sandbox_policy.sandbox_root must be a non-empty string");
+    }
+    if (!["success", "failed", "not_attempted"].includes(policy.cleanup_status)) {
+      fail(`sandbox_policy.cleanup_status is invalid: ${policy.cleanup_status}`);
+    }
+    if (typeof policy.enforced !== "boolean") {
+      fail("sandbox_policy.enforced must be boolean");
+    }
+    if (policy.enforced === false && (!Array.isArray(policy.limitations) || policy.limitations.length === 0)) {
+      fail("sandbox_policy.enforced=false must carry a visible limitation explaining why (fail closed)");
+    }
+    if (policy.cleanup_status === "failed" && !policy.cleanup_error) {
+      fail("sandbox_policy.cleanup_status=failed must record cleanup_error (never swallow a cleanup failure)");
+    }
+    if (policy.env_scrubbed === true && !Array.isArray(policy.allowlisted_vars)) {
+      fail("sandbox_policy.allowlisted_vars must be an array when env_scrubbed is true");
+    }
+    // Cross-field consistency: `enforced: true` is a claim that the full
+    // boundary was applied and held. It is a lie unless the environment was
+    // actually scrubbed AND cleanup actually succeeded.
+    if (policy.enforced === true && policy.env_scrubbed !== true) {
+      fail("sandbox_policy.enforced=true requires env_scrubbed=true (cannot claim an enforced boundary without a scrubbed environment)");
+    }
+    if (policy.enforced === true && policy.cleanup_status !== "success") {
+      fail(`sandbox_policy.enforced=true requires cleanup_status=success, got ${policy.cleanup_status}`);
+    }
+  }
+}
+
 if (typeof evidence.generated_input_count !== "number" || evidence.generated_input_count <= 0) {
   fail("generated_input_count must be positive");
 }
@@ -90,3 +138,10 @@ console.log("Fuzz harness evidence ok");
 console.log(`adapter: ${evidence.adapter}`);
 console.log(`tool_backed: ${evidence.adapter_availability.tool_backed}`);
 console.log(`generated_input_count: ${evidence.generated_input_count}`);
+if (evidence.sandbox_policy) {
+  console.log(
+    `sandbox_policy: env_scrubbed=${evidence.sandbox_policy.env_scrubbed}, vars_removed_count=${evidence.sandbox_policy.vars_removed_count}, sandbox_root=${evidence.sandbox_policy.sandbox_root}, cleanup_status=${evidence.sandbox_policy.cleanup_status}, enforced=${evidence.sandbox_policy.enforced}`,
+  );
+} else {
+  console.log("sandbox_policy: not_attempted (no harness child process was spawned)");
+}

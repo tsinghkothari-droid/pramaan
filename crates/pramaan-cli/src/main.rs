@@ -26,7 +26,7 @@ use pramaan_core::{
     ReviewerOverrideEvidence, RiskRefs, StageBudget, StageStatus, ToolIdentity,
     FEEDBACK_SCHEMA_VERSION, PROBE_SCHEMA_VERSION, RECEIPT_SCHEMA_VERSION,
 };
-use pramaan_sandbox::{SandboxPlan, SandboxRunner};
+use pramaan_sandbox::{SandboxPlan, SandboxPolicy, SandboxPolicyEvidence, SandboxRunner};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -597,6 +597,7 @@ fn run_probe_plan(args: ProbePlanArgs) -> Result<()> {
         &plan_path,
         &plan_digest,
         None,
+        &[],
         &bundle_root,
     );
     write_json(&receipt_path, &receipt)?;
@@ -712,6 +713,7 @@ fn run_probe_execute(args: ProbeExecuteArgs) -> Result<()> {
         &executed_plan_path,
         &executed_plan_digest,
         Some((&report_path, &report_digest)),
+        &report.executions,
         &bundle_root,
     );
     write_json(&receipt_path, &receipt)?;
@@ -766,6 +768,7 @@ struct ProbeExecutionRecord {
     stderr_digest: Option<String>,
     materialized_path: Option<String>,
     duration_ms: u128,
+    sandbox_policy: Option<SandboxPolicyEvidence>,
 }
 
 fn execute_probe_candidate(
@@ -775,8 +778,6 @@ fn execute_probe_candidate(
 ) -> Result<ProbeExecutionRecord> {
     let started = Instant::now();
     let probe_dir = sandbox_root.join(sanitize_probe_id(&probe.probe_id));
-    fs::create_dir_all(&probe_dir)
-        .with_context(|| format!("creating probe sandbox {}", probe_dir.display()))?;
 
     let mut record = ProbeExecutionRecord {
         probe_id: probe.probe_id.clone(),
@@ -790,6 +791,46 @@ fn execute_probe_candidate(
         stderr_digest: None,
         materialized_path: None,
         duration_ms: 0,
+        sandbox_policy: None,
+    };
+
+    let policy = match SandboxPolicy::for_existing_root(&probe_dir, &[]) {
+        Ok(policy) => policy,
+        Err(error) => {
+            record.execution_result = format!(
+                "executed_failed: could not create isolated sandbox directory {}: {error}",
+                probe_dir.display()
+            );
+            record.sandbox_status = ProbeSandboxStatus::ExecutedFailed;
+            record.rejection_reason = Some("sandbox_setup_error".to_string());
+            record.duration_ms = started.elapsed().as_millis();
+            record.sandbox_policy = Some(SandboxPolicyEvidence::unenforced(
+                &portable_path(&probe_dir),
+                format!("failed to create probe sandbox directory: {error}"),
+            ));
+            return Ok(record);
+        }
+    };
+
+    // Statically rejected probes never spawn a child process, so no sandbox
+    // boundary was ever applied. `enforced` must be false here — claiming an
+    // enforced boundary that was never applied would inflate the receipt's
+    // enforcement counts and mislead reviewers (fail closed, never fake).
+    let reject_static = |record: &mut ProbeExecutionRecord, policy: SandboxPolicy| {
+        let (cleanup_status, cleanup_error) = policy.cleanup();
+        record.sandbox_policy = Some(SandboxPolicyEvidence {
+            schema_version: pramaan_sandbox::SANDBOX_POLICY_EVIDENCE_SCHEMA_VERSION.to_string(),
+            env_scrubbed: false,
+            vars_removed_count: 0,
+            allowlisted_vars: Vec::new(),
+            sandbox_root: portable_path(&probe_dir),
+            cleanup_status,
+            cleanup_error,
+            enforced: false,
+            limitations: vec![
+                "Probe was rejected before any command was spawned; no sandbox boundary was applied and no child process environment was scrubbed.".to_string(),
+            ],
+        });
     };
 
     if probe.candidate_code.contains("Generate an isolated")
@@ -800,12 +841,14 @@ fn execute_probe_candidate(
                 .to_string();
         record.rejection_reason = Some("candidate_skeleton_or_missing_safe_marker".to_string());
         record.duration_ms = started.elapsed().as_millis();
+        reject_static(&mut record, policy);
         return Ok(record);
     }
     if let Some(reason) = dangerous_probe_token(&probe.candidate_code) {
         record.execution_result = format!("rejected_static: dangerous token {reason}");
         record.rejection_reason = Some(format!("dangerous_token:{reason}"));
         record.duration_ms = started.elapsed().as_millis();
+        reject_static(&mut record, policy);
         return Ok(record);
     }
     if !probe_binds_to_changed_behavior(probe) {
@@ -814,6 +857,7 @@ fn execute_probe_candidate(
                 .to_string();
         record.rejection_reason = Some("no_changed_behavior_binding".to_string());
         record.duration_ms = started.elapsed().as_millis();
+        reject_static(&mut record, policy);
         return Ok(record);
     }
 
@@ -835,6 +879,7 @@ fn execute_probe_candidate(
             record.execution_result = "rejected_static: unknown probe language".to_string();
             record.rejection_reason = Some("unknown_language".to_string());
             record.duration_ms = started.elapsed().as_millis();
+            reject_static(&mut record, policy);
             return Ok(record);
         }
     };
@@ -847,7 +892,14 @@ fn execute_probe_candidate(
     record.command = full_command;
     record.materialized_path = Some(portable_path(&probe_path));
 
-    match run_probe_command(command, &args, &probe_dir, timeout_ms) {
+    let (command_result, applied) = run_probe_command(command, &args, &policy, timeout_ms);
+    let sandbox_root = policy.sandbox_root().to_path_buf();
+    let (cleanup_status, cleanup_error) = policy.cleanup();
+    record.sandbox_policy = Some(
+        applied.into_evidence(&sandbox_root, cleanup_status, cleanup_error),
+    );
+
+    match command_result {
         Ok(output) => {
             record.stdout_digest = Some(sha256_hex(output.stdout.as_bytes()));
             record.stderr_digest = Some(sha256_hex(output.stderr.as_bytes()));
@@ -899,49 +951,69 @@ struct ProbeCommandOutput {
     timed_out: bool,
 }
 
+/// Runs a probe command under the hardened sandbox boundary: scrubbed
+/// environment (only PATH/HOME/LANG/the enumerated POSIX LC_ set/TMPDIR-family survive, plus the
+/// `PRAMAAN_PROBE_NETWORK` marker injected after scrubbing) and a cwd pinned
+/// inside the policy's isolated scratch root. Always returns the applied
+/// sandbox evidence alongside the command result, even on spawn failure, so
+/// the caller can build an honest receipt regardless of outcome.
 fn run_probe_command(
     command: &str,
     args: &[String],
-    cwd: &Path,
+    policy: &SandboxPolicy,
     timeout_ms: u64,
-) -> Result<ProbeCommandOutput> {
-    let started = Instant::now();
-    let mut child = Command::new(command)
+) -> (Result<ProbeCommandOutput>, pramaan_sandbox::AppliedSandbox) {
+    let mut process_command = Command::new(command);
+    process_command
         .args(args)
-        .current_dir(cwd)
-        .env("PRAMAAN_PROBE_NETWORK", "disabled")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut applied = policy.apply(&mut process_command, Path::new("."));
+    process_command.env("PRAMAAN_PROBE_NETWORK", "disabled");
+    applied.record_injected_vars(&["PRAMAAN_PROBE_NETWORK"]);
+
+    let started = Instant::now();
+    let mut child = match process_command
         .spawn()
-        .with_context(|| format!("spawning probe command {command}"))?;
+        .with_context(|| format!("spawning probe command {command}"))
+    {
+        Ok(child) => child,
+        Err(error) => return (Err(error), applied),
+    };
 
     let timeout = Duration::from_millis(timeout_ms.max(1));
     loop {
-        if child.try_wait()?.is_some() {
-            let output = child
-                .wait_with_output()
-                .context("collecting probe command output")?;
-            return Ok(ProbeCommandOutput {
-                exit_code: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                duration_ms: started.elapsed().as_millis(),
-                timed_out: false,
-            });
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let result = child
+                    .wait_with_output()
+                    .context("collecting probe command output")
+                    .map(|output| ProbeCommandOutput {
+                        exit_code: output.status.code(),
+                        stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                        stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                        duration_ms: started.elapsed().as_millis(),
+                        timed_out: false,
+                    });
+                return (result, applied);
+            }
+            Ok(None) => {}
+            Err(error) => return (Err(error).context("polling probe command"), applied),
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
-            let output = child
+            let result = child
                 .wait_with_output()
-                .context("collecting timed-out probe command output")?;
-            return Ok(ProbeCommandOutput {
-                exit_code: output.status.code(),
-                stdout: String::from_utf8_lossy(&output.stdout).to_string(),
-                stderr: String::from_utf8_lossy(&output.stderr).to_string(),
-                duration_ms: started.elapsed().as_millis(),
-                timed_out: true,
-            });
+                .context("collecting timed-out probe command output")
+                .map(|output| ProbeCommandOutput {
+                    exit_code: output.status.code(),
+                    stdout: String::from_utf8_lossy(&output.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&output.stderr).to_string(),
+                    duration_ms: started.elapsed().as_millis(),
+                    timed_out: true,
+                });
+            return (result, applied);
         }
         thread::sleep(Duration::from_millis(20));
     }
@@ -1217,12 +1289,74 @@ fn probe_candidate_code(
     )
 }
 
+/// Aggregate sandbox-policy evidence across probe executions that actually
+/// spawned a child process, so a reviewer sees the boundary applied to
+/// spawned probe processes from the receipt alone, without opening
+/// `ai-probe-execution.json`. Statically rejected probes never spawn and
+/// never had a boundary applied, so they are excluded — counting them would
+/// make "N/N enforced" either inflated (if faked) or misleadingly low.
+struct SandboxPolicySummary {
+    total: usize,
+    env_scrubbed_count: usize,
+    total_vars_removed: usize,
+    cleanup_failed_count: usize,
+    enforced_count: usize,
+}
+
+impl SandboxPolicySummary {
+    fn as_details_fragment(&self) -> String {
+        if self.total == 0 {
+            return "sandbox_policy: no probe commands were spawned in this run.".to_string();
+        }
+        format!(
+            "sandbox_policy: {}/{} spawned runs env_scrubbed, {} total vars removed, {}/{} enforced, {} cleanup failures.",
+            self.env_scrubbed_count,
+            self.total,
+            self.total_vars_removed,
+            self.enforced_count,
+            self.total,
+            self.cleanup_failed_count
+        )
+    }
+}
+
+fn aggregate_sandbox_policy_summary(executions: &[ProbeExecutionRecord]) -> SandboxPolicySummary {
+    let mut summary = SandboxPolicySummary {
+        total: 0,
+        env_scrubbed_count: 0,
+        total_vars_removed: 0,
+        cleanup_failed_count: 0,
+        enforced_count: 0,
+    };
+    for execution in executions {
+        if execution.sandbox_status == ProbeSandboxStatus::RejectedStatic {
+            continue;
+        }
+        let Some(policy) = &execution.sandbox_policy else {
+            continue;
+        };
+        summary.total += 1;
+        if policy.env_scrubbed {
+            summary.env_scrubbed_count += 1;
+        }
+        summary.total_vars_removed += policy.vars_removed_count;
+        if policy.cleanup_status == pramaan_sandbox::SandboxCleanupStatus::Failed {
+            summary.cleanup_failed_count += 1;
+        }
+        if policy.enforced {
+            summary.enforced_count += 1;
+        }
+    }
+    summary
+}
+
 fn probe_generation_receipt(
     manifest: &BundleManifest,
     artifact: &ProbePlanArtifact,
     plan_path: &Path,
     plan_digest: &str,
     execution_report: Option<(&Path, &str)>,
+    executions: &[ProbeExecutionRecord],
     bundle_root: &Path,
 ) -> Receipt {
     let now = timestamp(Utc::now());
@@ -1253,6 +1387,27 @@ fn probe_generation_receipt(
     metadata.insert(
         "prompt_hash".to_string(),
         artifact.provider.prompt_hash.clone(),
+    );
+    let sandbox_summary = aggregate_sandbox_policy_summary(executions);
+    metadata.insert(
+        "sandbox_runs_count".to_string(),
+        sandbox_summary.total.to_string(),
+    );
+    metadata.insert(
+        "sandbox_env_scrubbed_count".to_string(),
+        sandbox_summary.env_scrubbed_count.to_string(),
+    );
+    metadata.insert(
+        "sandbox_total_vars_removed".to_string(),
+        sandbox_summary.total_vars_removed.to_string(),
+    );
+    metadata.insert(
+        "sandbox_cleanup_failed_count".to_string(),
+        sandbox_summary.cleanup_failed_count.to_string(),
+    );
+    metadata.insert(
+        "sandbox_enforced_count".to_string(),
+        sandbox_summary.enforced_count.to_string(),
     );
 
     let mut outputs = vec![OutputRef {
@@ -1306,8 +1461,9 @@ fn probe_generation_receipt(
                 "AI evidence-seeking probe plan emitted".to_string()
             },
             details: format!(
-                "accepted={}, rejected={}, pending={}; provider output remains untrusted for final decisions.",
-                artifact.accepted_count, artifact.rejected_count, artifact.pending_count
+                "accepted={}, rejected={}, pending={}; provider output remains untrusted for final decisions. {}",
+                artifact.accepted_count, artifact.rejected_count, artifact.pending_count,
+                sandbox_summary.as_details_fragment(),
             ),
         },
         limitations: artifact.limitations.clone(),
@@ -3515,4 +3671,92 @@ fn bundle_path(bundle_root: &Path, path: &Path) -> String {
             }
         })
         .unwrap_or_else(|_| portable_path(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skeleton_probe() -> ProbeCandidate {
+        ProbeCandidate {
+            probe_id: "probe-001-r-014".to_string(),
+            risk_ids: vec!["R-014".to_string()],
+            kind: ProbeKind::RegressionAssertion,
+            language: ProbeLanguage::Python,
+            target_files: vec!["tests/test_checkout.py".to_string()],
+            prompt_hash: format!("sha256:{}", "1".repeat(64)),
+            candidate_code: "# Generate an isolated test for the changed behavior.".to_string(),
+            sandbox_status: ProbeSandboxStatus::RequiresExecution,
+            execution_result: "not_executed".to_string(),
+            kept_or_rejected: ProbeDecision::PendingExecution,
+            rejection_reason: None,
+        }
+    }
+
+    /// Adversarial (reviewer finding): a probe rejected before any command is
+    /// spawned had NO sandbox boundary applied — its evidence must say
+    /// `enforced: false` and `env_scrubbed: false`, never a fabricated
+    /// enforced boundary that inflates the receipt's enforcement counts.
+    #[test]
+    fn statically_rejected_probe_evidence_never_claims_an_enforced_boundary() {
+        let sandbox_root = std::env::temp_dir().join(format!(
+            "pramaan-reject-static-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox_root).expect("create test sandbox root");
+
+        let record = execute_probe_candidate(&skeleton_probe(), &sandbox_root, 1000)
+            .expect("statically rejected probe still returns a record");
+
+        assert_eq!(record.sandbox_status, ProbeSandboxStatus::RejectedStatic);
+        assert_eq!(record.decision, ProbeDecision::Rejected);
+        let policy = record
+            .sandbox_policy
+            .as_ref()
+            .expect("rejected probe must still carry honest sandbox evidence");
+        assert!(
+            !policy.enforced,
+            "no command was spawned, so no boundary was applied; enforced must be false"
+        );
+        assert!(!policy.env_scrubbed);
+        assert_eq!(policy.vars_removed_count, 0);
+        assert!(
+            policy
+                .limitations
+                .iter()
+                .any(|item| item.contains("no sandbox boundary was applied")),
+            "rejected-before-spawn must be visibly explained: {:?}",
+            policy.limitations
+        );
+
+        let _ = fs::remove_dir_all(&sandbox_root);
+    }
+
+    /// The receipt's aggregate sandbox counts must describe spawned probe
+    /// runs only — statically rejected probes (no boundary applied) must not
+    /// count toward "N/N enforced".
+    #[test]
+    fn aggregate_sandbox_summary_counts_only_spawned_runs() {
+        let sandbox_root = std::env::temp_dir().join(format!(
+            "pramaan-aggregate-test-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&sandbox_root).expect("create test sandbox root");
+        let rejected = execute_probe_candidate(&skeleton_probe(), &sandbox_root, 1000)
+            .expect("statically rejected probe record");
+        assert_eq!(rejected.sandbox_status, ProbeSandboxStatus::RejectedStatic);
+        assert!(rejected.sandbox_policy.is_some());
+
+        let summary = aggregate_sandbox_policy_summary(&[rejected]);
+        assert_eq!(
+            summary.total, 0,
+            "a statically rejected probe spawned nothing and must not count as a sandbox run"
+        );
+        assert_eq!(summary.enforced_count, 0);
+        assert!(summary
+            .as_details_fragment()
+            .contains("no probe commands were spawned"));
+
+        let _ = fs::remove_dir_all(&sandbox_root);
+    }
 }
